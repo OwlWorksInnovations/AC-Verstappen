@@ -1,0 +1,260 @@
+"""Training loop.
+
+Collects transitions from every car in the session into one replay buffer and
+runs QR-SAC updates. Because all cars share the policy, `total_steps` counts
+*environment* steps: with 39 cars each step yields up to 39 transitions.
+
+Real-time budget: at 60 Hz and 39 cars, 50k env steps is ~14 minutes of wall
+clock and ~2M transitions. That is the practical ceiling for one AC session.
+"""
+
+from __future__ import annotations
+
+import copy
+import csv
+import json
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+from . import obs as obs_mod
+from .config import Config
+from .env import ACTION_DIM, AcVecEnv
+from .sac import ReplayBuffer, SACAgent, resolve_device
+
+
+class Trainer:
+    def __init__(
+        self,
+        env: AcVecEnv,
+        agent: SACAgent,
+        cfg: Config,
+        *,
+        run_dir: str | Path | None = None,
+        seed: int | None = None,
+        verbose: bool = True,
+    ):
+        self.env = env
+        self.agent = agent
+        self.cfg = cfg
+        self.seed = cfg.train.seed if seed is None else seed
+        self.verbose = verbose
+        self.rng = np.random.default_rng(self.seed)
+
+        self.run_dir = Path(run_dir or cfg.train.run_dir)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.buffer = ReplayBuffer(
+            cfg.sac.buffer_size, obs_mod.OBS_DIM, ACTION_DIM
+        )
+
+        self.env_steps = 0
+        self.transitions = 0
+        self._grad_accum = 0.0
+        self._recent_rewards: list[float] = []
+        self._log_rows: list[dict] = []
+        self._t0 = time.perf_counter()
+        self._last_save = 0
+
+        # Asynchronous learner: SAC updates run in a background thread so the
+        # 60 Hz control loop never waits on a gradient step. The control loop
+        # acts with a snapshot of the actor that is refreshed every
+        # `actor_sync_every` updates.
+        self.async_learner = bool(getattr(cfg.train, "async_learner", True))
+        self.sync_every = int(getattr(cfg.train, "actor_sync_every", 50))
+        self._buf_lock = threading.Lock()
+        self._net_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._learner_err: BaseException | None = None
+        self._act_actor = copy.deepcopy(agent.actor) if self.async_learner else agent.actor
+
+    # -- logging ------------------------------------------------------------
+
+    def _log(self, msg: str) -> None:
+        if self.verbose:
+            elapsed = time.perf_counter() - self._t0
+            print(f"[train {elapsed:7.1f}s] {msg}", flush=True)
+
+    def _record(self, row: dict) -> None:
+        self._log_rows.append(row)
+        path = self.run_dir / "metrics.csv"
+        write_header = not path.exists()
+        with path.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(row))
+            if write_header:
+                writer.writeheader()
+            writer.writerow(row)
+
+    # -- checkpointing ------------------------------------------------------
+
+    def save(self, name: str = "latest.pt") -> Path:
+        path = self.run_dir / name
+        self.agent.save(
+            path,
+            extra={
+                "stage": "sac",
+                "env_steps": self.env_steps,
+                "transitions": self.transitions,
+                "config": {
+                    "env": self.cfg.env.__dict__,
+                    "sac": self.cfg.sac.__dict__,
+                    "net": self.cfg.net.__dict__,
+                },
+            },
+        )
+        return path
+
+    # -- main loop ----------------------------------------------------------
+
+    def run(self, total_steps: int | None = None) -> dict:
+        total = self.cfg.train.total_steps if total_steps is None else total_steps
+        print_every = max(1, self.cfg.train.print_every)
+        save_every = max(1, self.cfg.train.save_every)
+
+        obs = self.env.reset()
+        self._log(
+            f"start: {self.env.n} cars, obs_dim {obs_mod.OBS_DIM}, "
+            f"buffer {self.cfg.sac.buffer_size}, device {self.agent.device}"
+        )
+
+        learner = None
+        if self.async_learner:
+            learner = threading.Thread(target=self._learner_loop, name="sac-learner", daemon=True)
+            learner.start()
+        try:
+            self._control_loop(obs, total, print_every, save_every)
+        finally:
+            self._stop.set()
+            if learner is not None:
+                learner.join(timeout=10.0)
+
+        path = self.save("final.pt")
+        self._log(f"done: {self.env_steps} steps, {self.transitions} transitions -> {path}")
+        return self._summary()
+
+    def _act(self, obs: np.ndarray) -> np.ndarray:
+        import torch
+
+        with torch.no_grad():
+            x = torch.as_tensor(obs, dtype=torch.float32, device=self.agent.device)
+            a, _, _ = self._act_actor.sample(x, deterministic=False)
+        return a.cpu().numpy().astype(np.float32)
+
+    def _learner_loop(self) -> None:
+        import torch
+
+        # Measured on a 12-thread CPU: 4 intra-op threads is fastest for these
+        # small MLPs; more threads only add sync overhead.
+        nt = int(self.cfg.train.num_threads) or 4
+        torch.set_num_threads(nt)
+        try:
+            n = 0
+            while not self._stop.is_set():
+                if len(self.buffer) < self.cfg.sac.learning_starts:
+                    time.sleep(0.05)
+                    continue
+                with self._buf_lock:
+                    batch = self.buffer.sample(self.cfg.sac.batch_size, self.rng)
+                with self._net_lock:
+                    self.agent.update(batch)
+                n += 1
+                if n % self.sync_every == 0:
+                    with self._net_lock:
+                        self._act_actor.load_state_dict(self.agent.actor.state_dict())
+        except BaseException as e:  # surface it in the main thread
+            self._learner_err = e
+            self._stop.set()
+
+    def _control_loop(self, obs, total, print_every, save_every) -> None:
+        while self.env_steps < total:
+            if self._learner_err is not None:
+                raise RuntimeError("SAC learner thread failed") from self._learner_err
+            actions = self._act(obs)
+            result = self.env.step(actions)
+
+            # Store only transitions from running cars. Waiting cars are held
+            # on the brakes and would teach the policy to stall.
+            mask = result.valid
+            if mask.any():
+                with self._buf_lock:
+                    self.buffer.add(
+                        obs[mask],
+                        actions[mask],
+                        result.reward[mask],
+                        result.obs[mask],
+                        (~result.terminated[mask]).astype(np.float32),
+                    )
+                self.transitions += int(mask.sum())
+                self._recent_rewards.extend(result.reward[mask].tolist())
+
+            obs = result.obs
+            self.env_steps += 1
+
+            # ---- gradient updates ----
+            if not self.async_learner and len(self.buffer) >= self.cfg.sac.learning_starts:
+                self._grad_accum += self.cfg.sac.grad_steps_per_step
+                n_grad = int(self._grad_accum)
+                self._grad_accum -= n_grad
+                for _ in range(n_grad):
+                    batch = self.buffer.sample(self.cfg.sac.batch_size, self.rng)
+                    self.agent.update(batch)
+
+            # ---- reporting ----
+            if self.env_steps % print_every == 0:
+                self._report()
+
+            if self.env_steps - self._last_save >= save_every:
+                self._last_save = self.env_steps
+                with self._net_lock:
+                    path = self.save()
+                self._log(f"checkpoint -> {path}")
+
+    # -- metrics ------------------------------------------------------------
+
+    def _report(self) -> None:
+        stats = self.env.stats()
+        sac = self.agent.stats
+        recent = self._recent_rewards[-5000:]
+        reward_mean = float(np.mean(recent)) if recent else 0.0
+        elapsed = time.perf_counter() - self._t0
+        fps = self.env_steps / max(elapsed, 1e-6)
+        row = {
+            "env_steps": self.env_steps,
+            "transitions": self.transitions,
+            "episodes": stats.get("episodes", 0),
+            "finished": stats.get("finished", 0),
+            "crashed": stats.get("crashed", 0),
+            "ep_return_mean": round(stats.get("ep_return_mean", 0.0), 3),
+            "reward_mean": round(reward_mean, 4),
+            "alpha": round(sac.alpha, 4),
+            "critic_loss": round(sac.critic_loss, 5),
+            "actor_loss": round(sac.actor_loss, 5),
+            "q_mean": round(sac.q_mean, 3),
+            "entropy": round(sac.entropy, 3),
+            "grad_steps": sac.grad_steps,
+            "fps": round(fps, 2),
+            "elapsed_s": round(elapsed, 1),
+        }
+        self._record(row)
+        self._log(
+            f"steps {self.env_steps} | trans {self.transitions} | "
+            f"eps {row['episodes']} (fin {row['finished']} / crash {row['crashed']}) | "
+            f"ret {row['ep_return_mean']:.1f} | r {row['reward_mean']:.3f} | "
+            f"alpha {row['alpha']:.3f} | q {row['q_mean']:.1f} | "
+            f"{row['fps']:.1f} steps/s"
+        )
+
+    def _summary(self) -> dict:
+        stats = self.env.stats()
+        summary = {
+            "env_steps": self.env_steps,
+            "transitions": self.transitions,
+            "elapsed_s": round(time.perf_counter() - self._t0, 1),
+            "env": stats,
+            "sac": self.agent.stats.__dict__,
+        }
+        (self.run_dir / "summary.json").write_text(
+            json.dumps(summary, indent=2), encoding="utf-8"
+        )
+        return summary

@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Training output
+runs/
+*.pt
+
+# Generated from the track's ai/fast_lane.ai at first run (track data is not ours to redistribute)
+spline/*.csv

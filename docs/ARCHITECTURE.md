@@ -1,0 +1,112 @@
+# Architecture
+
+## Goal
+
+Train a single policy that can drive an AE86 down Akina downhill in Assetto
+Corsa, GT Sophy style: maximise pace, stay on track, don't be twitchy, recover
+from mistakes. The same policy controls every car; the cars run in parallel in
+one AC session to generate experience.
+
+## Data flow
+
+```
+                    ┌──────────────────────────────────────────────┐
+                    │ Assetto Corsa + CSP (one process, one track) │
+                    │                                              │
+ai_recorder.lua ──► │  car 0..N-1 physics @ 333 Hz                 │
+                    │    ▲            │                            │
+AiLoop.lua ───────► │    │ reset      ▼                            │
+                    │    │    AcTools.CSP.NewBehaviour.CustomAI.*  │
+                    └────┼────────────┼────────────────────────────┘
+                         │            │ named shared memory
+                         │            ▼
+                    ┌────┴────────────────────────────┐
+                    │ acrl.bridge.ACBridge             │
+                    │  write CarControls<i>.v0         │
+                    │  read  Car<i>.v0                 │
+                    │  write SimState.v1               │
+                    └────┬────────────────────────────┘
+                         │ CaiCarData / controls
+                         ▼
+                    ┌─────────────────────────────────┐
+                    │ acrl.env.AcVecEnv                │
+                    │  obs extraction (ego-only)       │
+                    │  reward                          │
+                    │  async episode boundary detect   │
+                    └────┬────────────────────────────┘
+                         │ (obs, action, reward, next_obs, mask)
+                         ▼
+                    ┌─────────────────────────────────┐
+                    │ acrl.sac / acrl.trainer          │
+                    │  replay buffer                   │
+                    │  QR-SAC updates                  │
+                    │  checkpoints + metrics           │
+                    └─────────────────────────────────┘
+```
+
+## Why this shape
+
+- **One process, many cars.** 39 cars = 39x transition throughput for the same
+  wall clock. All cars share a policy; the replay buffer pools them.
+- **MMF, not input injection.** CSP's Custom AI writes controls straight into the
+  physics input struct. It is sample-accurate at 333 Hz, per-car, and does not
+  fight the Windows input stack.
+- **Lua resets, Python learns.** The reset decision needs track knowledge and
+  has to run inside the game; AiLoop already solves it. Python only detects the
+  resulting spline jump and treats it as a terminal.
+- **Ego-only observation.** Car-car collisions and slipstream are disabled, so
+  other cars are not part of the task. Keeping them out of the observation makes
+  the policy smaller and the problem stationary.
+- **QR-SAC, not PPO.** The sim is real-time and expensive; off-policy replay is
+  worth a lot. Quantile critics handle the crash-heavy return distribution
+  better than a single mean critic.
+
+## Module responsibilities
+
+- `protocol.py` owns the byte layout. If a struct is wrong, everything is wrong,
+  so sizes and critical offsets are asserted at import time.
+- `bridge.py` owns OS resources (file mappings, views). It never decides what a
+  "good" action is.
+- `spline.py` owns geometry. The env asks it for lateral error, heading error
+  and lookahead curvature; it does not know about rewards or policies.
+- `obs.py` is a pure function from `(car state, spline, prev action)` to a
+  normalised float32 vector. Keep it deterministic and cheap.
+- `reward.py` is a pure function. Tune it by editing numbers, not control flow.
+- `env.py` is the only place that knows about episode boundaries. It masks out
+  WAITING cars so the trainer never learns "brake forever at the start line".
+- `trainer.py` owns the outer loop and run artifacts. It should not know about
+  ctypes or MMF names.
+
+## Observation contract
+
+`obs.OBS_DIM` is currently 43. The layout is stable within a run and is saved
+implicitly by checkpoints (checkpoints store `obs_dim`). Changing the layout
+invalidates old checkpoints and BC datasets.
+
+Wheel slip/load slots are present in the live observation but absent from
+`ai_recorder` CSVs. `obs_from_recording` fills them with zeros. That is an
+acceptable BC bootstrap, not a substitute for real RL data.
+
+## Reset contract
+
+AiLoop teleports cars; the env never teleports. The env considers a car WAITING
+from the moment it emits a terminal until it observes a backward spline jump
+larger than 25% of track length (or `wait_timeout_s` elapses). While WAITING:
+
+- controls = full brake, zero throttle/steer
+- transitions are not added to the replay buffer
+- observation is still produced (so vector shapes stay fixed) but marked invalid
+
+## What to verify on the first real run
+
+1. `python -m acrl probe --cars 4` shows advancing `packet_id` and plausible
+   `spline_position`/speed.
+2. `steer_lock_deg` matches the AE86: log full-lock wheel angle in-game, set
+   the config, confirm the obs steer channel hits ~±1.
+3. With AiLoop active, crashing a car produces a WAITING->RUNNING cycle in the
+   trainer log, not a stuck brake.
+4. `SimState.v1.disable_collisions` actually prevents car-car contact (CSP
+   version / surface permissions / session type can all block it).
+5. `physics.setExtraAIGrip(carIndex, 1.0)` is applied if you want realistic
+   grip; otherwise the AI has 120% grip and your policy will learn the wrong
+   limit.

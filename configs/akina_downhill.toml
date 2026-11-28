@@ -1,0 +1,81 @@
+[spline]
+# Path to the spline CSV dumped by the AiLoop Lua app. Relative paths are
+# resolved from the project root. If the file is absent and allow_synthetic is
+# true, a synthetic mountain road is used instead (mock runs and tests).
+dump_path = "spline/akina_downhill.csv"
+allow_synthetic = false
+
+[session]
+# Car 0 is you (the player). Custom AI drives cars 1..39 - Akina downhill has
+# 40 pit boxes. Cars missing from the session are skipped automatically.
+cars = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39]
+control_hz = 60.0
+time_scale = 1.0
+disable_collisions = true
+attach_timeout_s = 60.0
+
+[env]
+finish_point = 0.995
+start_point = 0.002
+max_episode_s = 300.0
+stuck_speed_ms = 1.0
+stuck_seconds = 4.0
+crash_grace_s = 0.25
+wait_timeout_s = 20.0
+off_track_margin_m = 0.8
+steer_lock_deg = 450.0
+
+[reward]
+progress = 1.0
+progress_clip_min = -10.0
+progress_clip_max = 60.0
+lateral = 0.02
+lateral_scale = 5.0
+heading = 0.5
+heading_scale = 0.5
+steer_rate = 0.05
+action_change = 0.02
+crash = 50.0
+off_track = 3.0
+reverse = 2.0
+finish = 100.0
+scale = 1.0
+
+[net]
+hidden = [256, 256]
+n_quantiles = 32
+activation = "relu"
+
+[sac]
+lr_actor = 0.0003
+lr_critic = 0.0003
+lr_alpha = 0.0003
+gamma = 0.99
+tau = 0.005
+batch_size = 512
+buffer_size = 1000000
+learning_starts = 20000
+grad_steps_per_step = 1.0
+huber_kappa = 1.0
+log_std_min = -5.0
+log_std_max = 1.0
+
+[train]
+total_steps = 2000000
+seed = 0
+run_dir = "runs/sac"
+log_every = 500
+save_every = 25000
+eval_every = 50000
+device = "auto"
+num_threads = 0
+print_every = 2000
+
+[bc]
+epochs = 50
+batch_size = 1024
+lr = 0.0003
+val_fraction = 0.1
+recordings = []
+out_dir = "runs/bc"
+device = "auto"

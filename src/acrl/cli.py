@@ -1,0 +1,382 @@
+"""Command-line entry points.
+
+All commands read the same TOML config (see `configs/akina_downhill.toml`) and
+accept `--config`. When a value is also exposed as a flag, the flag wins.
+
+Typical flow:
+
+    # 1. Smoke-test the protocol against a live session.
+    python -m acrl probe --cars 4
+
+    # 2. Drive the mock for a minute to verify the training stack.
+    python -m acrl mock --cars 8 --steps 20000
+
+    # 3. Convert an ai_recorder CSV into a behaviour-cloning checkpoint.
+    python -m acrl bc --recordings "C:/Users/.../Documents/Assetto Corsa/ai_laps/*.csv"
+
+    # 4. Fine-tune with QR-SAC in the real game.
+    python -m acrl train --bc runs/bc/bc.pt
+
+    # 5. Watch a checkpoint drive.
+    python -m acrl drive --checkpoint runs/sac/final.pt --cars 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from . import obs as obs_mod
+from .config import Config, load as load_config, save as save_config
+from .env import AcVecEnv
+from .mock import MockAC
+from .sac import SACAgent, resolve_device
+from .spline import Spline
+
+
+def _add_common(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--config", default=None, help="TOML config path")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--verbose", action="store_true", default=True)
+    p.add_argument("--quiet", action="store_false", dest="verbose")
+
+
+def _cfg(args) -> Config:
+    cfg = load_config(args.config)
+    if args.seed is not None:
+        cfg.train.seed = args.seed
+    return cfg
+
+
+def _find_ailoop_dump(path: Path) -> Path | None:
+    """Look for the centreline CSV that AiLoop writes inside AC's Documents folder."""
+    docs = Path.home() / "Documents" / "Assetto Corsa" / "cfg" / "extension" / "state" / "lua"
+    if not docs.exists():
+        return None
+    hits = sorted(docs.rglob("*_spline.csv"), key=lambda p: p.stat().st_mtime, reverse=True)
+    stem = path.stem  # e.g. akina_downhill
+    for h in hits:
+        if stem in h.name:
+            return h
+    return hits[0] if hits else None
+
+
+def _ailoop_errors() -> list[Path]:
+    docs = Path.home() / "Documents" / "Assetto Corsa" / "cfg" / "extension" / "state" / "lua"
+    return sorted(docs.rglob("*.error.txt")) if docs.exists() else []
+
+
+def _spline(cfg: Config) -> Spline:
+    path = Path(cfg.spline.dump_path)
+    found = None
+    if not path.exists() and not cfg.spline.allow_synthetic:
+        # Preferred source: the track's own AI line, no game-side dump needed.
+        fast_lane = Path(cfg.spline.fast_lane)
+        if fast_lane.exists():
+            sp = Spline.from_fast_lane(str(fast_lane))
+            sp.save_csv(str(path))
+            print(f"[acrl] built {path} from {fast_lane} ({sp.length:.0f} m)", flush=True)
+            return sp
+    if not path.exists():
+        import time
+
+        # AiLoop writes the dump on its first update after the session loads,
+        # which can be a little after Custom AI comes up. Give it time.
+        deadline = time.time() + (0.0 if cfg.spline.allow_synthetic else cfg.spline.wait_s)
+        found = _find_ailoop_dump(path)
+        while found is None and time.time() < deadline:
+            found = _find_ailoop_dump(path)
+            if found is None:
+                time.sleep(1.0)
+        if found is None:
+            for err in _ailoop_errors():
+                text = err.read_text(errors="replace")
+                print(f"[acrl] AiLoop reported an error ({err}):\n{text}", flush=True)
+    if found is not None:
+        import shutil
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(found, path)
+        print(f"[acrl] copied spline dump {found} -> {path}", flush=True)
+    if path.exists():
+        return Spline.load(path)
+    if cfg.spline.allow_synthetic:
+        print(f"[acrl] spline dump missing ({path}); using synthetic road", flush=True)
+        return Spline.synthetic()
+    raise FileNotFoundError(
+        f"spline dump not found: {path}\n"
+        "Run the AiLoop Lua app in Assetto Corsa once; it writes this file at\n"
+        "session start. For an offline smoke test pass --synthetic-spline or set\n"
+        "[spline].allow_synthetic = true."
+    )
+
+
+# -- commands ---------------------------------------------------------------
+
+
+def cmd_probe(args) -> int:
+    """Attach to a live AC session and print what we see."""
+    from .bridge import ACBridge
+
+    cfg = _cfg(args)
+    cars = args.cars or cfg.session.cars[:4]
+    with ACBridge(
+        cars,
+        timeout=cfg.session.attach_timeout_s,
+        allow_partial=args.allow_partial,
+        disable_collisions=cfg.session.disable_collisions,
+        time_scale=cfg.session.time_scale,
+        verbose=True,
+    ) as bridge:
+        statuses = bridge.status()
+        for st in statuses:
+            print(
+                f"car {st.car:2d}  ready={st.ready}  packet={st.packet_id:8d}  "
+                f"spline={st.spline_position:.4f}  speed={st.speed_kmh:6.1f} km/h"
+            )
+        # Hold the cars still for a second so the MMFs are definitely alive.
+        for _ in range(60):
+            for car in cars:
+                bridge.write_controls(car, 0.0, 0.0, 1.0)
+            bridge.advance(1.0 / 60.0)
+        print("probe ok")
+    return 0
+
+
+def cmd_mock(args) -> int:
+    """Run the full training stack against the toy simulator."""
+    cfg = _cfg(args)
+    cfg.spline.allow_synthetic = True
+    if args.cars:
+        cfg.session.cars = list(range(args.cars))
+    cfg.env.control_hz = args.hz
+    cfg.train.total_steps = args.steps
+    cfg.train.print_every = args.print_every
+    cfg.train.save_every = max(args.steps + 1, cfg.train.save_every)
+    cfg.sac.learning_starts = min(cfg.sac.learning_starts, max(256, args.steps // 10))
+    cfg.sac.buffer_size = min(cfg.sac.buffer_size, max(4096, args.steps * len(cfg.session.cars)))
+    cfg.sac.batch_size = min(cfg.sac.batch_size, 128)
+
+    spline = _spline(cfg)
+    mock = MockAC(cfg.session.cars, spline, seed=cfg.train.seed, verbose=args.verbose)
+    env = AcVecEnv(mock, spline, cfg.env, cfg.session.cars)
+    agent = SACAgent(obs_mod.OBS_DIM, 3, cfg.sac, cfg.net, device=args.device, seed=cfg.train.seed)
+
+    from .trainer import Trainer
+
+    trainer = Trainer(env, agent, cfg, verbose=args.verbose)
+    try:
+        summary = trainer.run(args.steps)
+    finally:
+        mock.close()
+    print("mock summary:", summary["env"])
+    return 0
+
+
+def cmd_drive(args) -> int:
+    """Drive a live session with a saved checkpoint (or random actions)."""
+    from .bridge import ACBridge
+
+    cfg = _cfg(args)
+    spline = _spline(cfg)
+    cars = args.cars_list or cfg.session.cars
+
+    agent = None
+    if args.checkpoint:
+        agent = SACAgent(obs_mod.OBS_DIM, 3, cfg.sac, cfg.net, device=args.device)
+        payload = agent.load(args.checkpoint)
+        print(f"[acrl] loaded {args.checkpoint} ({payload.get('stage', '?')})", flush=True)
+
+    with ACBridge(
+        cars,
+        timeout=cfg.session.attach_timeout_s,
+        disable_collisions=cfg.session.disable_collisions,
+        time_scale=cfg.session.time_scale,
+        allow_partial=True,
+    ) as bridge:
+        cars = bridge.cars
+        env = AcVecEnv(bridge, spline, cfg.env, cars)
+        obs = env.reset()
+        rng = np.random.default_rng(cfg.train.seed)
+        steps = 0
+        try:
+            while args.steps <= 0 or steps < args.steps:
+                if agent is None:
+                    actions = rng.uniform([-0.2, 0.0, 0.0], [0.2, 0.6, 0.2], size=(len(cars), 3))
+                else:
+                    actions = agent.act_batch(obs, deterministic=not args.stochastic)
+                    # The env expects throttle/brake in [0,1] but the actor's
+                    # tanh output is [-1,1]. Map the pedal axes.
+                    actions = actions.copy()
+                    actions[:, 1] = (actions[:, 1] + 1.0) * 0.5
+                    actions[:, 2] = (actions[:, 2] + 1.0) * 0.5
+                result = env.step(actions.astype(np.float32))
+                obs = result.obs
+                steps += 1
+                if steps % 600 == 0:
+                    print(f"step {steps}  {env.stats()}", flush=True)
+        except KeyboardInterrupt:
+            print("\n[acrl] stopped by user", flush=True)
+    return 0
+
+
+def cmd_train(args) -> int:
+    """QR-SAC fine-tuning on a live AC session."""
+    from .bridge import ACBridge
+    from .trainer import Trainer
+
+    cfg = _cfg(args)
+    if args.cars:
+        cfg.session.cars = list(range(1, args.cars + 1))
+    if args.steps:
+        cfg.train.total_steps = args.steps
+    if args.run_dir:
+        cfg.train.run_dir = args.run_dir
+
+    spline = _spline(cfg)
+    agent = SACAgent(obs_mod.OBS_DIM, 3, cfg.sac, cfg.net, device=args.device, seed=cfg.train.seed)
+    if args.bc:
+        payload = agent.load(args.bc)
+        print(f"[acrl] warm start from {args.bc} ({payload.get('stage', '?')})", flush=True)
+
+    with ACBridge(
+        cfg.session.cars,
+        timeout=cfg.session.attach_timeout_s,
+        disable_collisions=cfg.session.disable_collisions,
+        time_scale=cfg.session.time_scale,
+        allow_partial=True,
+    ) as bridge:
+        env = AcVecEnv(bridge, spline, cfg.env, bridge.cars)
+        trainer = Trainer(env, agent, cfg, verbose=args.verbose)
+        try:
+            summary = trainer.run()
+        except KeyboardInterrupt:
+            path = trainer.save("interrupt.pt")
+            print(f"\n[acrl] interrupted, saved {path}", flush=True)
+            summary = trainer._summary()
+    print(json_summary(summary))
+    return 0
+
+
+def json_summary(summary: dict) -> str:
+    import json
+
+    return json.dumps(summary, indent=2, default=float)
+
+
+def cmd_bc(args) -> int:
+    """Behaviour-clone from ai_recorder CSV files."""
+    from . import bc as bc_mod
+    from . import recorder
+
+    cfg = _cfg(args)
+    cfg.spline.allow_synthetic = bool(args.synthetic_spline)
+    spline = _spline(cfg)
+
+    patterns = args.recordings or cfg.bc.recordings
+    paths: list[Path] = []
+    for pat in patterns:
+        matches = glob.glob(pat)
+        if matches:
+            paths.extend(Path(m) for m in matches)
+        elif Path(pat).exists():
+            paths.append(Path(pat))
+    if not paths:
+        raise SystemExit("no recordings found; pass --recordings 'path/*.csv'")
+
+    if args.out_dir:
+        cfg.bc.out_dir = args.out_dir
+    data = recorder.load(paths, spline, finish_point=cfg.env.finish_point, steer_lock_deg=cfg.env.steer_lock_deg)
+    print(f"[acrl] loaded {len(data)} samples from {data.segments} segments ({data.rows} rows)", flush=True)
+    agent, history = bc_mod.train(data, cfg.bc, cfg.net, cfg.sac, seed=cfg.train.seed, verbose=args.verbose)
+    best = min(history, key=lambda h: h.val_loss)
+    print(f"[acrl] best epoch {best.epoch} val_loss {best.val_loss:.5f}")
+    return 0
+
+
+def cmd_record_info(args) -> int:
+    from . import recorder
+
+    cfg = _cfg(args)
+    cfg.spline.allow_synthetic = bool(args.synthetic_spline)
+    spline = _spline(cfg)
+    patterns = args.recordings or cfg.bc.recordings
+    paths = [Path(m) for pat in patterns for m in glob.glob(pat)]
+    if not paths:
+        raise SystemExit("no recordings found")
+    data = recorder.load(paths, spline, finish_point=cfg.env.finish_point, steer_lock_deg=cfg.env.steer_lock_deg)
+    print(f"rows {data.rows}")
+    print(f"segments {data.segments}")
+    print(f"samples {len(data)}")
+    print(f"obs_dim {data.obs.shape[1]}")
+    print(f"action mean {data.action.mean(axis=0)} std {data.action.std(axis=0)}")
+    print(f"kept {data.weight.sum():.0f} / {len(data.weight)}")
+    return 0
+
+
+# -- parser -----------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="acrl", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("probe", help="attach to a live AC session and print status")
+    _add_common(s)
+    s.add_argument("--cars", nargs="*", type=int, default=None)
+    s.add_argument("--allow-partial", action="store_true",
+                   help="succeed if at least one requested car is live")
+    s.set_defaults(func=cmd_probe)
+
+    s = sub.add_parser("mock", help="run the training stack against a toy simulator")
+    _add_common(s)
+    s.add_argument("--cars", type=int, default=8)
+    s.add_argument("--steps", type=int, default=20_000)
+    s.add_argument("--hz", type=float, default=60.0)
+    s.add_argument("--device", default="cpu")
+    s.add_argument("--print-every", type=int, default=2000)
+    s.set_defaults(func=cmd_mock)
+
+    s = sub.add_parser("drive", help="drive a live session with a checkpoint")
+    _add_common(s)
+    s.add_argument("--checkpoint", default=None)
+    s.add_argument("--cars-list", nargs="*", type=int, default=None)
+    s.add_argument("--steps", type=int, default=0, help="0 = run until Ctrl-C")
+    s.add_argument("--device", default="cpu")
+    s.add_argument("--stochastic", action="store_true")
+    s.set_defaults(func=cmd_drive)
+
+    s = sub.add_parser("train", help="QR-SAC on a live AC session")
+    _add_common(s)
+    s.add_argument("--bc", default=None, help="BC checkpoint to warm-start from")
+    s.add_argument("--cars", type=int, default=None)
+    s.add_argument("--steps", type=int, default=None)
+    s.add_argument("--run-dir", default=None)
+    s.add_argument("--device", default="auto")
+    s.set_defaults(func=cmd_train)
+
+    s = sub.add_parser("bc", help="behaviour cloning from ai_recorder CSVs")
+    _add_common(s)
+    s.add_argument("--recordings", nargs="*", default=None)
+    s.add_argument("--out-dir", default=None)
+    s.add_argument("--device", default="auto")
+    s.add_argument("--synthetic-spline", action="store_true")
+    s.set_defaults(func=cmd_bc)
+
+    s = sub.add_parser("record-info", help="summarise recorder CSVs")
+    _add_common(s)
+    s.add_argument("--recordings", nargs="*", default=None)
+    s.add_argument("--synthetic-spline", action="store_true")
+    s.set_defaults(func=cmd_record_info)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
