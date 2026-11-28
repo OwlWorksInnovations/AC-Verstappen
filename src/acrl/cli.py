@@ -151,6 +151,8 @@ def cmd_mock(args) -> int:
     """Run the full training stack against the toy simulator."""
     cfg = _cfg(args)
     cfg.spline.allow_synthetic = True
+    # Never touch the real run's saved state.
+    cfg.train.run_dir = "runs/mock"
     if args.cars:
         cfg.session.cars = list(range(args.cars))
     cfg.env.control_hz = args.hz
@@ -252,12 +254,12 @@ def cmd_train(args) -> int:
     ) as bridge:
         env = AcVecEnv(bridge, spline, cfg.env, bridge.cars)
         trainer = Trainer(env, agent, cfg, verbose=args.verbose)
-        try:
-            summary = trainer.run()
-        except KeyboardInterrupt:
-            path = trainer.save("interrupt.pt")
-            print(f"\n[acrl] interrupted, saved {path}", flush=True)
-            summary = trainer._summary()
+        # Resume by default: pick up where the last session stopped.
+        if not args.fresh:
+            trainer.resume()
+        elif (trainer.run_dir / trainer.STATE_FILE).exists():
+            print("[acrl] --fresh: ignoring saved state in", trainer.run_dir, flush=True)
+        summary = trainer.run()
     print(json_summary(summary))
     return 0
 
@@ -357,6 +359,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--steps", type=int, default=None)
     s.add_argument("--run-dir", default=None)
     s.add_argument("--device", default="auto")
+    s.add_argument("--fresh", action="store_true",
+                   help="start a new run instead of resuming run_dir/latest.pt")
     s.set_defaults(func=cmd_train)
 
     s = sub.add_parser("bc", help="behaviour cloning from ai_recorder CSVs")

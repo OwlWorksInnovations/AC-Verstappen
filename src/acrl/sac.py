@@ -67,6 +67,30 @@ class ReplayBuffer:
     def __len__(self) -> int:
         return self.size
 
+    def save(self, path: str | Path) -> None:
+        """Save the filled part of the buffer (uncompressed: fast, ~360 MB full)."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        n = self.size
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "wb") as fh:
+            np.savez(
+                fh,
+                obs=self.obs[:n], action=self.action[:n], reward=self.reward[:n],
+                next_obs=self.next_obs[:n], bootstrap=self.bootstrap[:n],
+                meta=np.array([self.ptr, self.size, self.capacity], dtype=np.int64),
+            )
+        os.replace(tmp, path)
+
+    def load(self, path: str | Path) -> None:
+        with np.load(Path(path)) as z:
+            ptr, size, _cap = (int(v) for v in z["meta"])
+            n = min(size, self.capacity)
+            for name in ("obs", "action", "reward", "next_obs", "bootstrap"):
+                getattr(self, name)[:n] = z[name][:n]
+        self.size = n
+        self.ptr = ptr % self.capacity if size <= self.capacity else n % self.capacity
+
 
 def _fused_ok() -> bool:
     try:
@@ -257,10 +281,16 @@ class SACAgent:
             "target2": self.target2.state_dict(),
             "log_alpha": self.log_alpha.detach().cpu(),
             "stats": asdict(self.stats),
+            "actor_opt": self.actor_opt.state_dict(),
+            "critic_opt": self.critic_opt.state_dict(),
+            "alpha_opt": self.alpha_opt.state_dict(),
         }
         if extra:
             payload.update(extra)
-        torch.save(payload, path)
+        # Write-then-rename so a crash mid-save never corrupts the checkpoint.
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
 
     def load(self, path: str | Path, load_optimizers: bool = False) -> dict:
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
@@ -275,4 +305,6 @@ class SACAgent:
             self.actor_opt.load_state_dict(payload["actor_opt"])
             self.critic_opt.load_state_dict(payload["critic_opt"])
             self.alpha_opt.load_state_dict(payload["alpha_opt"])
+        if "stats" in payload:
+            self.stats = SACStats(**payload["stats"])
         return payload

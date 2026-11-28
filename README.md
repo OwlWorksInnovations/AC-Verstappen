@@ -77,6 +77,19 @@ Do these with Assetto Corsa **closed** (AC rewrites some cfg files on exit).
    It writes `spline/akina_downhill.csv` on first session start; copy that file
    into this repo's `spline/` directory (or point `spline.dump_path` at it).
 
+## Daily use: start, pause, resume
+
+| Action | How |
+|---|---|
+| Start or resume | Double-click `Start-ACRL-Akina.cmd`. It launches AC (you + 39 AI on Street tyres, low graphics, unneeded apps off) and the trainer **resumes from `runs/sac/latest.pt`** if it exists. |
+| Pause / stop | Double-click `Stop-ACRL.cmd`. The trainer saves networks, optimizer state and the replay buffer, then AC is closed and your graphics/apps are restored. |
+| Start over | `python -m acrl train --fresh` (or move `runs/sac` aside). |
+
+Safety nets: full state is also saved every `train.save_every` steps (~7 min), on
+Ctrl+C, and automatically if AC closes or crashes (no new physics data for 30 s).
+Pausing AC with Esc for more than 30 s also counts, so use Stop instead.
+`buffer.npz` grows to ~360 MB when the 1M-transition buffer is full.
+
 ## Python setup
 
 ```powershell

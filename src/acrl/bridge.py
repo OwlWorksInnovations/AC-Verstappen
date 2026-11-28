@@ -73,6 +73,11 @@ class ACBridge:
         self.verbose = verbose
         self._controls: dict[int, p.SharedMemory] = {}
         self._tp_hold: dict[int, int] = {}
+        # Heartbeat: if CSP stops publishing (AC closed, crashed or paused),
+        # raise so the trainer can save and exit instead of learning garbage.
+        self.stall_s = 30.0
+        self._hb_packet = None
+        self._hb_time = time.perf_counter()
         self._states: dict[int, p.SharedMemory] = {}
         self._deadline = time.perf_counter()
         self._closed = False
@@ -195,6 +200,15 @@ class ACBridge:
 
     def advance(self, dt: float) -> None:
         """Sleep until the next control tick."""
+        if self._states:
+            now = time.perf_counter()
+            pkt = int(self.read(self.cars[0]).packet_id)
+            if pkt != self._hb_packet:
+                self._hb_packet, self._hb_time = pkt, now
+            elif now - self._hb_time > self.stall_s:
+                raise ConnectionError(
+                    f"Assetto Corsa stopped updating for {self.stall_s:.0f}s (closed, crashed or paused)"
+                )
         self._deadline += dt
         now = time.perf_counter()
         delay = self._deadline - now

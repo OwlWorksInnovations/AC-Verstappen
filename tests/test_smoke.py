@@ -119,3 +119,51 @@ def test_replay_and_sac_update() -> None:
     out = agent.act_batch(obs_arr[:4], deterministic=True)
     assert out.shape == (4, 3)
     assert np.isfinite(out).all()
+
+
+def test_stop_and_resume(tmp_path) -> None:
+    """A STOP file saves full state; a new Trainer resumes with it intact."""
+    import threading
+    import time
+
+    from acrl.config import Config
+    from acrl.trainer import Trainer
+
+    def make():
+        cfg = Config()
+        cfg.train.run_dir = str(tmp_path)
+        cfg.train.print_every = 10_000
+        cfg.train.save_every = 10_000
+        cfg.sac.learning_starts = 64
+        cfg.sac.batch_size = 32
+        cfg.sac.buffer_size = 5000
+        cfg.net.hidden = [32, 32]
+        cfg.net.n_quantiles = 8
+        sp = Spline.synthetic()
+        cars = [0, 1]
+        mock = MockAC(cars, sp, seed=0, verbose=False)
+        env = AcVecEnv(mock, sp, cfg.env, cars)
+        agent = SACAgent(obs.OBS_DIM, 3, cfg.sac, cfg.net, device="cpu")
+        return Trainer(env, agent, cfg, verbose=False), mock
+
+    t1, m1 = make()
+    threading.Timer(1.5, lambda: (tmp_path / Trainer.STOP_FILE).touch()).start()
+    t1.run(total_steps=10**9)
+    m1.close()
+    steps, trans = t1.env_steps, t1.transitions
+    assert (tmp_path / Trainer.STATE_FILE).exists()
+    assert (tmp_path / Trainer.BUFFER_FILE).exists()
+    assert not (tmp_path / Trainer.STOP_FILE).exists()
+    assert steps > 0 and len(t1.buffer) > 0
+    w = t1.agent.actor.state_dict()
+
+    t2, m2 = make()
+    assert t2.resume()
+    assert t2.env_steps == steps and t2.transitions == trans
+    assert len(t2.buffer) == len(t1.buffer)
+    assert np.array_equal(t2.buffer.obs[: len(t2.buffer)], t1.buffer.obs[: len(t1.buffer)])
+    for k, v in t2.agent.actor.state_dict().items():
+        assert np.array_equal(v.numpy(), w[k].numpy())
+    t2.run(total_steps=steps + 50)
+    m2.close()
+    assert t2.env_steps == steps + 50

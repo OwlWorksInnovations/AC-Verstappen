@@ -55,6 +55,7 @@ class Trainer:
         self._recent_rewards: list[float] = []
         self._log_rows: list[dict] = []
         self._t0 = time.perf_counter()
+        self._session_start_steps = 0
         self._last_save = 0
 
         # Asynchronous learner: SAC updates run in a background thread so the
@@ -107,10 +108,44 @@ class Trainer:
 
     # -- main loop ----------------------------------------------------------
 
+    STATE_FILE = "latest.pt"
+    BUFFER_FILE = "buffer.npz"
+    STOP_FILE = "STOP"
+
+    def save_state(self) -> Path:
+        """Everything needed to resume: networks, optimizers, counters, buffer."""
+        with self._net_lock:
+            path = self.save(self.STATE_FILE)
+        with self._buf_lock:
+            self.buffer.save(self.run_dir / self.BUFFER_FILE)
+        return path
+
+    def resume(self) -> bool:
+        """Load the last saved state from run_dir. Returns False if none."""
+        state = self.run_dir / self.STATE_FILE
+        buf = self.run_dir / self.BUFFER_FILE
+        if not state.exists():
+            return False
+        payload = self.agent.load(state, load_optimizers=True)
+        self.env_steps = int(payload.get("env_steps", 0))
+        self.transitions = int(payload.get("transitions", 0))
+        self._last_save = self.env_steps
+        self._session_start_steps = self.env_steps
+        if buf.exists():
+            self.buffer.load(buf)
+        self._act_actor.load_state_dict(self.agent.actor.state_dict())
+        self._log(
+            f"resumed from {state}: {self.env_steps} steps, {self.transitions} transitions, "
+            f"buffer {len(self.buffer)}, {self.agent.stats.grad_steps} grad steps"
+        )
+        return True
+
     def run(self, total_steps: int | None = None) -> dict:
         total = self.cfg.train.total_steps if total_steps is None else total_steps
         print_every = max(1, self.cfg.train.print_every)
         save_every = max(1, self.cfg.train.save_every)
+        stop_file = self.run_dir / self.STOP_FILE
+        stop_file.unlink(missing_ok=True)
 
         obs = self.env.reset()
         self._log(
@@ -122,15 +157,26 @@ class Trainer:
         if self.async_learner:
             learner = threading.Thread(target=self._learner_loop, name="sac-learner", daemon=True)
             learner.start()
+        reason = "done"
         try:
-            self._control_loop(obs, total, print_every, save_every)
+            reason = self._control_loop(obs, total, print_every, save_every, stop_file)
+        except KeyboardInterrupt:
+            reason = "interrupted (Ctrl+C)"
+        except ConnectionError as e:
+            reason = f"lost Assetto Corsa: {e}"
         finally:
             self._stop.set()
             if learner is not None:
                 learner.join(timeout=10.0)
+            # Always leave a resumable state behind, however we got here.
+            self._log(f"stopping: {reason}; saving state...")
+            path = self.save_state()
+            stop_file.unlink(missing_ok=True)
+            self._log(f"saved {path} + {self.BUFFER_FILE} ({len(self.buffer)} transitions). Safe to close.")
 
-        path = self.save("final.pt")
-        self._log(f"done: {self.env_steps} steps, {self.transitions} transitions -> {path}")
+        if reason == "done":
+            path = self.save("final.pt")
+            self._log(f"done: {self.env_steps} steps, {self.transitions} transitions -> {path}")
         return self._summary()
 
     def _act(self, obs: np.ndarray) -> np.ndarray:
@@ -166,8 +212,10 @@ class Trainer:
             self._learner_err = e
             self._stop.set()
 
-    def _control_loop(self, obs, total, print_every, save_every) -> None:
+    def _control_loop(self, obs, total, print_every, save_every, stop_file) -> str:
         while self.env_steps < total:
+            if self.env_steps % 30 == 0 and stop_file.exists():
+                return "stop requested"
             if self._learner_err is not None:
                 raise RuntimeError("SAC learner thread failed") from self._learner_err
             actions = self._act(obs)
@@ -206,9 +254,9 @@ class Trainer:
 
             if self.env_steps - self._last_save >= save_every:
                 self._last_save = self.env_steps
-                with self._net_lock:
-                    path = self.save()
-                self._log(f"checkpoint -> {path}")
+                path = self.save_state()
+                self._log(f"checkpoint -> {path} (+ buffer)")
+        return "done"
 
     # -- metrics ------------------------------------------------------------
 
@@ -218,7 +266,7 @@ class Trainer:
         recent = self._recent_rewards[-5000:]
         reward_mean = float(np.mean(recent)) if recent else 0.0
         elapsed = time.perf_counter() - self._t0
-        fps = self.env_steps / max(elapsed, 1e-6)
+        fps = (self.env_steps - self._session_start_steps) / max(elapsed, 1e-6)
         row = {
             "env_steps": self.env_steps,
             "transitions": self.transitions,
