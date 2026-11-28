@@ -56,13 +56,25 @@ $gfxFiles = @(
   (Join-Path $docsCfg 'extension\particles_fx.ini'),
   (Join-Path $docsCfg 'extension\reflections_fx.ini'),
   (Join-Path $docsCfg 'extension\skidmarks_fx.ini'),
-  (Join-Path $docsCfg 'extension\rain_fx.ini')
+  (Join-Path $docsCfg 'extension\rain_fx.ini'),
+  (Join-Path $docsCfg 'python.ini')
 )
+
+# In-game apps with a per-frame cost that training does not need. Python apps
+# are switched off in python.ini; Lua apps that load at startup are moved out
+# of apps\lua into apps\lua-acrl-off. Both come back when AC closes.
+$offPythonApps = @('SIDEKICK', 'FFBCLIP', 'GMETER', 'CHAT')
+$offLuaApps    = @('ext_controls')
+$luaDir = Join-Path $ac 'apps\lua'
+$luaOff = Join-Path $ac 'apps\lua-acrl-off'
 
 function Restore-UserGraphics {
   foreach ($f in $gfxFiles) {
     if (Test-Path "$f.acrl-user") { Move-Item -Force "$f.acrl-user" $f }
     elseif (Test-Path "$f.acrl-none") { Remove-Item -Force $f -ErrorAction SilentlyContinue; Remove-Item -Force "$f.acrl-none" }
+  }
+  foreach ($a in $offLuaApps) {
+    if ((Test-Path "$luaOff\$a") -and !(Test-Path "$luaDir\$a")) { Move-Item "$luaOff\$a" "$luaDir\$a" }
   }
 }
 
@@ -110,15 +122,27 @@ function Use-TrainingGraphics {
     'MIRROR'       = @{ HQ = 0; SIZE = 0 }
     'POST_PROCESS' = @{ ENABLED = 0; GLARE = 0; QUALITY = 0; DOF = 0; FXAA = 0; RAYS_OF_GOD = 0; HEAT_SHIMMER = 0 }
   }
-  foreach ($f in $gfxFiles[1..($gfxFiles.Count - 1)]) { Set-IniValues $f @{ 'BASIC' = @{ ENABLED = 0 } } }
+  foreach ($f in ($gfxFiles | Where-Object { $_ -like '*\extension\*' })) { Set-IniValues $f @{ 'BASIC' = @{ ENABLED = 0 } } }
+
+  # Apps off for the session.
+  $py = @{}; foreach ($a in $offPythonApps) { $py[$a] = @{ ACTIVE = 0 } }
+  Set-IniValues (Join-Path $docsCfg 'python.ini') $py
+  $movedLua = @()
+  foreach ($a in $offLuaApps) {
+    if (Test-Path "$luaDir\$a") {
+      if (!(Test-Path $luaOff)) { New-Item -ItemType Directory $luaOff | Out-Null }
+      Move-Item "$luaDir\$a" "$luaOff\$a"; $movedLua += $a
+    }
+  }
 
   # Watcher: restore the user's files the moment AC closes.
   $restore = ($gfxFiles | ForEach-Object {
     "if (Test-Path '$_.acrl-user') { Move-Item -Force '$_.acrl-user' '$_' } elseif (Test-Path '$_.acrl-none') { Remove-Item -Force '$_' -EA 0; Remove-Item -Force '$_.acrl-none' }"
   }) -join '; '
+  foreach ($a in $movedLua) { $restore += "; if (!(Test-Path '$luaDir\$a')) { Move-Item '$luaOff\$a' '$luaDir\$a' }" }
   $watch = "Start-Sleep 20; while (Get-Process acs -EA 0) { Start-Sleep 3 }; $restore"
   Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', $watch
-  Write-Host "training graphics preset on (960x540 window, 30 fps, effects off); restores when AC closes" -ForegroundColor Cyan
+  Write-Host "training preset on: 960x540 window, 30 fps, effects off, apps off ($(($offPythonApps + $movedLua) -join ', ')); restores when AC closes" -ForegroundColor Cyan
 }
 
 # A previous run that never restored (power loss, killed watcher): fix it now.

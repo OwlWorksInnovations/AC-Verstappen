@@ -28,10 +28,9 @@ if (Test-Path $modeDst) { Remove-Item -Recurse -Force $modeDst }
 Copy-Item -Recurse -Force $modeSrc $modeDst
 Write-Host "installed CM mode -> $modeDst"
 
-Ensure-Dir (Split-Path -Parent $aiDst)
-if (Test-Path $aiDst) { Remove-Item -Recurse -Force $aiDst }
-Copy-Item -Recurse -Force $aiSrc $aiDst
-Write-Host "installed AiLoop -> $aiDst"
+# AiLoop is no longer used: the Python env resets cars itself through CSP's
+# teleport, and a second reset owner would fight it. Remove old installs.
+if (Test-Path $aiDst) { Remove-Item -Recurse -Force $aiDst; Write-Host "removed obsolete AiLoop app -> $aiDst" }
 
 # Quick Drive preset for double-click launcher
 Ensure-Dir $cmPreset
