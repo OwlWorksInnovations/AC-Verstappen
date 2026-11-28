@@ -285,6 +285,7 @@ class Trainer:
             "elapsed_s": round(elapsed, 1),
         }
         self._record(row)
+        self._write_crash_map()
         self._log(
             f"steps {self.env_steps} | trans {self.transitions} | "
             f"eps {row['episodes']} (fin {row['finished']} / crash {row['crashed']}) | "
@@ -292,6 +293,24 @@ class Trainer:
             f"alpha {row['alpha']:.3f} | q {row['q_mean']:.1f} | "
             f"{row['fps']:.1f} steps/s"
         )
+
+    def _write_crash_map(self) -> None:
+        """runs/<run>/crashes.csv: where crashes happen, per 100 m, this session.
+        Sorted by count so the worst spots are at the top."""
+        bins = getattr(self.env, "crash_bins", None)
+        if not bins:
+            return
+        step = getattr(self.env, "CRASH_BIN_M", 100.0)
+        rows = sorted(bins.items(), key=lambda kv: -sum(kv[1].values()))
+        total = sum(sum(v.values()) for v in bins.values())
+        lines = ["from_m,to_m,crashes,share_pct,offtrack,collision,stuck"]
+        for b, v in rows:
+            n = sum(v.values())
+            lines.append(f"{b * step:.0f},{(b + 1) * step:.0f},{n},{100 * n / total:.1f},"
+                         f"{v['offtrack']},{v['collision']},{v['stuck']}")
+        tmp = self.run_dir / "crashes.csv.tmp"
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(self.run_dir / "crashes.csv")
 
     def _summary(self) -> dict:
         stats = self.env.stats()

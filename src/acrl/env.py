@@ -44,9 +44,14 @@ class EnvConfig:
     # A wheel dipping onto a kerb for one frame is not a crash.
     crash_grace_s: float = 0.25
 
-    # Off-track is measured geometrically, not from `wheels_valid_surface`:
-    # that flag means "there is a surface under this wheel", which is true on
-    # grass and gravel too. Kerbs are forgiven by this margin.
+    # Off-track rule: at least this many wheels must be on a surface the track
+    # marks IS_VALID_TRACK=1 (CSP's per-wheel `wheels_valid_surface` bits; on
+    # Akina grass is 0, road and gutters are 1). 2 = "two wheels on at all
+    # times": using the gutter is fine, all four off is not.
+    min_wheels_on_track: int = 2
+    # Backstop for tracks without surface flags: car centre beyond the AI-line
+    # side width plus this margin. The fast_lane widths include run-off in
+    # places (up to ~20 m on Akina), so this alone does not stop cutting.
     off_track_margin_m: float = 0.8
 
     # Steering wheel lock in degrees; converts the simulator's wheel angle to
@@ -112,6 +117,8 @@ class AcVecEnv:
         # initial reset so CSP never moves all cars in one physics step.
         self._tp_delay = np.zeros(n, dtype=np.int64)
         self._rng = np.random.default_rng()
+        # 100 m bin index -> {"offtrack": n, "collision": n, "stuck": n}
+        self.crash_bins: dict[int, dict[str, int]] = {}
 
     # -- helpers ------------------------------------------------------------
 
@@ -272,12 +279,13 @@ class AcVecEnv:
 
             ds = s - self._prev_s[i]
 
-            # Off-track: the car centre is beyond the paved width (plus a kerb
-            # margin). `wheels_valid_surface` is not used for this because a
-            # wheel on grass still reports a valid surface.
+            # Off-track: fewer than min_wheels_on_track wheels on valid track
+            # surface (verified live: the bits drop to 0 on Akina's grass).
             wl, wr = self.spline.width_at(sp)
             half = wr if lateral > 0.0 else wl
-            off = abs(lateral) > half + self.cfg.off_track_margin_m
+            wheels_on = bin(int(car.wheels_valid_surface) & 0xF).count("1")
+            off = (wheels_on < self.cfg.min_wheels_on_track
+                   or abs(lateral) > half + self.cfg.off_track_margin_m)
             self._off_t[i] = self._off_t[i] + self.dt if off else 0.0
             collided = coll > self._prev_coll[i] and cdepth > 0.02
             crashed = collided or self._off_t[i] > self.cfg.crash_grace_s
@@ -315,6 +323,9 @@ class AcVecEnv:
                 terminated[i] = True
                 info["finished"][i] = finished
                 info["crashed"][i] = crashed
+                if not finished:
+                    why = "collision" if collided else ("offtrack" if crashed else "stuck")
+                    self._log_crash(s, why)
                 self._record_episode(i, finished)
                 self._enter_wait(i, s, coll)
             elif timeout:
@@ -370,6 +381,14 @@ class AcVecEnv:
     def _accumulate(self, i: int, r: float) -> None:
         self._ep_return[i] += r
         self._ep_len[i] += 1
+
+    CRASH_BIN_M = 100.0
+
+    def _log_crash(self, s_m: float, why: str) -> None:
+        """Count crashes per 100 m of track, by cause (see Trainer: crashes.csv)."""
+        b = int(max(0.0, s_m) // self.CRASH_BIN_M)
+        row = self.crash_bins.setdefault(b, {"offtrack": 0, "collision": 0, "stuck": 0})
+        row[why] += 1
 
     def _record_episode(self, i: int, finished: bool) -> None:
         self._completed.append(
