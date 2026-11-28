@@ -186,6 +186,9 @@ def cmd_drive(args) -> int:
     cfg = _cfg(args)
     spline = _spline(cfg)
     cars = args.cars_list or cfg.session.cars
+    if not args.random_start:
+        # A proper run: every attempt starts on the start line, at rest.
+        cfg.env.random_start_max = 0.0
 
     agent = None
     if args.checkpoint:
@@ -205,24 +208,40 @@ def cmd_drive(args) -> int:
         obs = env.reset()
         rng = np.random.default_rng(cfg.train.seed)
         steps = 0
+        runs = finishes = 0
+        best = None
+        length_m = spline.length * cfg.env.finish_point
+        print(f"[acrl] driving {len(cars)} car(s) from the start line. Ctrl+C to stop.", flush=True)
         try:
             while args.steps <= 0 or steps < args.steps:
                 if agent is None:
                     actions = rng.uniform([-0.2, 0.0, 0.0], [0.2, 0.6, 0.2], size=(len(cars), 3))
                 else:
+                    # Exactly what training sends: raw tanh actions; the env
+                    # clips throttle/brake to [0, 1].
                     actions = agent.act_batch(obs, deterministic=not args.stochastic)
-                    # The env expects throttle/brake in [0,1] but the actor's
-                    # tanh output is [-1,1]. Map the pedal axes.
-                    actions = actions.copy()
-                    actions[:, 1] = (actions[:, 1] + 1.0) * 0.5
-                    actions[:, 2] = (actions[:, 2] + 1.0) * 0.5
                 result = env.step(actions.astype(np.float32))
                 obs = result.obs
                 steps += 1
-                if steps % 600 == 0:
-                    print(f"step {steps}  {env.stats()}", flush=True)
+                for i in np.flatnonzero(result.terminated):
+                    ep = next((e for e in reversed(env._completed) if e.get("car") == cars[i]), {"length": 0})
+                    t = ep["length"] * env.dt
+                    runs += 1
+                    if result.info["finished"][i]:
+                        finishes += 1
+                        best = t if best is None else min(best, t)
+                        print(f"car {cars[i]:2d}  FINISHED in {t:7.2f} s"
+                              f"   (best {best:.2f} s, {finishes}/{runs} runs finished)", flush=True)
+                    else:
+                        dist = env._prev_s[i]
+                        print(f"car {cars[i]:2d}  crashed after {t:6.1f} s at {dist:6.0f} m "
+                              f"({100 * dist / length_m:4.1f}% of the run)", flush=True)
         except KeyboardInterrupt:
             print("\n[acrl] stopped by user", flush=True)
+        except ConnectionError as e:
+            print(f"\n[acrl] {e}", flush=True)
+        print(f"[acrl] {runs} runs, {finishes} finished"
+              + (f", best {best:.2f} s" if best is not None else ""), flush=True)
     return 0
 
 
@@ -350,6 +369,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--steps", type=int, default=0, help="0 = run until Ctrl-C")
     s.add_argument("--device", default="cpu")
     s.add_argument("--stochastic", action="store_true")
+    s.add_argument("--random-start", action="store_true",
+                   help="start each attempt at a random point (like training) instead of the start line")
     s.set_defaults(func=cmd_drive)
 
     s = sub.add_parser("train", help="QR-SAC on a live AC session")
