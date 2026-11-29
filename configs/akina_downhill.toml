@@ -59,6 +59,7 @@ grad_steps_per_step = 1.0
 huber_kappa = 1.0
 log_std_min = -5.0
 log_std_max = 1.0
+alpha_min = 0.01             # healthy runs sat at ~0.012; collapse went to 0.008
 
 [train]
 total_steps = 0              # 0 = train until you stop it (Stop-ACRL.cmd)

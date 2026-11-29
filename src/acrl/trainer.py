@@ -120,6 +120,21 @@ class Trainer:
             self.buffer.save(self.run_dir / self.BUFFER_FILE)
         return path
 
+    BACKUP_EVERY = 100_000
+
+    def _backup(self, path: Path) -> None:
+        """Keep a copy of the model every BACKUP_EVERY steps in checkpoints/,
+        so a change that makes training worse can be rolled back."""
+        n = self.env_steps // self.BACKUP_EVERY
+        if n == getattr(self, "_last_backup", None):
+            return
+        self._last_backup = n
+        import shutil
+        dest = self.run_dir / "checkpoints" / f"step_{self.env_steps:09d}.pt"
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copy2(path, dest)
+        self._log(f"backup -> {dest}")
+
     def resume(self) -> bool:
         """Load the last saved state from run_dir. Returns False if none."""
         state = self.run_dir / self.STATE_FILE
@@ -258,6 +273,7 @@ class Trainer:
                 self._last_save = self.env_steps
                 path = self.save_state()
                 self._log(f"checkpoint -> {path} (+ buffer)")
+                self._backup(path)
         return "done"
 
     # -- metrics ------------------------------------------------------------

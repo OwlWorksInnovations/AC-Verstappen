@@ -64,6 +64,10 @@ class SACConfig:
     learning_starts: int = 20_000
     grad_steps_per_step: float = 1.0
     target_entropy: float | None = None
+    # Floor on the entropy temperature. Without it alpha can collapse and the
+    # policy locks into one habit (seen at 2.96M steps: cars stopped using
+    # the throttle and coasted). 0 = no floor.
+    alpha_min: float = 0.0
     # Huber threshold for the quantile loss.
     huber_kappa: float = 1.0
     # Tanh action noise floor, so the policy never fully saturates.

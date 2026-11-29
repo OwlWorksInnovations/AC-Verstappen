@@ -162,6 +162,8 @@ class SACAgent:
         self.target_entropy = target_entropy
         self.log_alpha = torch.zeros(1, requires_grad=True, device=self.device)
         self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=cfg.lr_alpha)
+        amin = float(getattr(cfg, "alpha_min", 0.0) or 0.0)
+        self._log_alpha_min = float(np.log(amin)) if amin > 0 else None
         self._critic_params = list(self.critic1.parameters()) + list(self.critic2.parameters())
 
         self.taus = (
@@ -243,6 +245,9 @@ class SACAgent:
         self.alpha_opt.zero_grad(set_to_none=True)
         alpha_loss.backward()
         self.alpha_opt.step()
+        if self._log_alpha_min is not None:
+            with torch.no_grad():
+                self.log_alpha.clamp_(min=self._log_alpha_min)
 
         # ---- target networks ----
         self._soft_update(self.target1, self.critic1)

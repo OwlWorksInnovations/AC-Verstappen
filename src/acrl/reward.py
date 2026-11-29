@@ -38,7 +38,7 @@ class RewardConfig:
     # scrubs speed. Rear sliding (drift, countersteer) is never penalised, so
     # a drifting line stays open if it turns out faster. Per step:
     #   understeer * min(front_nd - threshold, cap), only if rear_nd < rear_grip
-    understeer: float = 0.05
+    understeer: float = 0.02
     understeer_threshold: float = 1.2
     understeer_cap: float = 2.0
     understeer_rear_grip: float = 1.0
