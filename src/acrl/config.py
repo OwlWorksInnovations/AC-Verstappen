@@ -78,6 +78,7 @@ class SACConfig:
 @dataclass
 class TrainConfig:
     total_steps: int = 2_000_000
+    updates_per_step: float = 0.0
     seed: int = 0
     run_dir: str = "runs/sac"
     log_every: int = 500

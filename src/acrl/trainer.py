@@ -209,11 +209,19 @@ class Trainer:
         # small MLPs; more threads only add sync overhead.
         nt = int(self.cfg.train.num_threads) or 4
         torch.set_num_threads(nt)
+        # Cap gradient updates per environment step. Uncapped, the learner ran
+        # at ~28 updates/s (~0.5 per step) and the critic diverged within
+        # 30k steps; it was stable for 2M steps at ~0.14. 0 = no cap.
+        ratio = float(getattr(self.cfg.train, "updates_per_step", 0.0) or 0.0)
+        start_steps = self.env_steps
         try:
             n = 0
             while not self._stop.is_set():
                 if len(self.buffer) < self.cfg.sac.learning_starts:
                     time.sleep(0.05)
+                    continue
+                if ratio > 0.0 and n >= ratio * (self.env_steps - start_steps) + 20:
+                    time.sleep(0.002)
                     continue
                 with self._buf_lock:
                     batch = self.buffer.sample(self.cfg.sac.batch_size, self.rng)
