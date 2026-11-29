@@ -32,6 +32,11 @@ class RewardConfig:
     # Smoothness penalties.
     steer_rate: float = 0.05  # per |d steer|
     action_change: float = 0.02  # per ||d action||^2
+    # Steering asked for beyond what the rate limiter lets through. Without
+    # this the policy learned to command near-lock left/right and let the
+    # limiter turn it into a 12 Hz zig-zag on straights, since only the
+    # (small) applied change was penalised. Steering inside the limit is free.
+    steer_excess: float = 0.1  # per unit of |requested - applied| steer
 
     # Understeer: front tyres past peak grip (normalised slip > threshold)
     # while the rear still grips. Steering lock the fronts cannot use only
@@ -76,6 +81,7 @@ def compute(
     speed_ms: float,
     crashed: bool,
     finished: bool,
+    steer_excess: float = 0.0,
     front_nd_slip: float = 0.0,
     rear_nd_slip: float = 0.0,
 ) -> tuple[float, RewardInfo]:
@@ -92,6 +98,8 @@ def compute(
 
     d_steer = abs(float(action[0]) - float(prev_action[0]))
     r -= cfg.steer_rate * d_steer
+
+    r -= cfg.steer_excess * steer_excess
 
     d0, d1, d2 = (float(a) - float(b) for a, b in zip(action, prev_action))
     r -= cfg.action_change * (d0 * d0 + d1 * d1 + d2 * d2)

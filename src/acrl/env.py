@@ -187,6 +187,7 @@ class AcVecEnv:
     def step(self, actions: np.ndarray) -> StepResult:
         actions = np.asarray(actions, dtype=np.float32).reshape(self.n, ACTION_DIM)
         actions = np.clip(actions, [-1.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+        requested_steer = actions[:, 0].copy()
         if self.cfg.max_steer_rate > 0.0:
             # What the car actually gets: steering can only move so far per
             # tick. The applied action is what is penalised and observed next
@@ -338,6 +339,7 @@ class AcVecEnv:
                 speed_ms=speed_ms,
                 crashed=crashed,
                 finished=finished,
+                steer_excess=abs(float(requested_steer[i]) - float(actions[i, 0])),
                 front_nd_slip=max(float(car.wheels[0].nd_slip), float(car.wheels[1].nd_slip)),
                 rear_nd_slip=max(float(car.wheels[2].nd_slip), float(car.wheels[3].nd_slip)),
             )
