@@ -189,8 +189,8 @@ class AcVecEnv:
         actions = np.clip(actions, [-1.0, 0.0, 0.0], [1.0, 1.0, 1.0])
         if self.cfg.max_steer_rate > 0.0:
             # What the car actually gets: steering can only move so far per
-            # tick. The applied action (not the raw one) is what is penalised,
-            # observed next step, and stored for learning.
+            # tick. The applied action is what is penalised and observed next
+            # step; the trainer stores the policy's raw action for learning.
             d = self.cfg.max_steer_rate * self.dt
             prev = self.prev_action[:, 0]
             actions[:, 0] = np.clip(actions[:, 0], prev - d, prev + d)

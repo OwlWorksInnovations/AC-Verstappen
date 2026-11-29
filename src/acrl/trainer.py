@@ -247,8 +247,12 @@ class Trainer:
             # Store only transitions from running cars. Waiting cars are held
             # on the brakes and would teach the policy to stall.
             mask = result.valid
-            # Store what the car actually did (after the steering rate limit).
-            actions = result.info.get("applied_action", actions)
+            # Store the policy's own action, not the rate-limited one. The
+            # limit is part of the environment (the observation carries the
+            # applied steering). Storing limited actions meant the critic only
+            # ever saw small steering changes, while the actor queried it on
+            # any action; its over-optimistic guesses there drove Q upward and
+            # the policy collapsed into coasting (three times).
             if mask.any():
                 with self._buf_lock:
                     self.buffer.add(
