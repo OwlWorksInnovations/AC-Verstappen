@@ -44,6 +44,16 @@ class EnvConfig:
     # A wheel dipping onto a kerb for one frame is not a crash.
     crash_grace_s: float = 0.25
 
+    # Collision rule. CSP bumps collision_counter for any contact, including
+    # scraping a gutter lip or a seam in the road (measured on Akina: a fixed
+    # 0.044 m lip at ~3678 m ended runs of cars driving straight at 95 km/h).
+    # A contact only counts as a crash if it is deep, or if within
+    # `collision_window_s` it costs more speed than braking alone could.
+    collision_min_depth_m: float = 0.02
+    collision_hard_depth_m: float = 0.10
+    collision_window_s: float = 0.3
+    collision_speed_loss_ms: float = 4.0
+
     # Off-track rule: at least this many wheels must be on a surface the track
     # marks IS_VALID_TRACK=1 (CSP's per-wheel `wheels_valid_surface` bits; on
     # Akina grass is 0, road and gutters are 1). 2 = "two wheels on at all
@@ -98,6 +108,8 @@ class AcVecEnv:
 
         self._prev_s = np.zeros(n, dtype=np.float64)
         self._prev_coll = np.zeros(n, dtype=np.int64)
+        self._hit_t = np.full(n, -1.0)       # time since contact began (-1 = none)
+        self._hit_speed = np.zeros(n)        # speed when the contact began
         self._episode_t = np.zeros(n, dtype=np.float64)
         self._off_t = np.zeros(n, dtype=np.float64)
         self._stuck_t = np.zeros(n, dtype=np.float64)
@@ -287,7 +299,7 @@ class AcVecEnv:
             off = (wheels_on < self.cfg.min_wheels_on_track
                    or abs(lateral) > half + self.cfg.off_track_margin_m)
             self._off_t[i] = self._off_t[i] + self.dt if off else 0.0
-            collided = coll > self._prev_coll[i] and cdepth > 0.02
+            collided = self._collision(i, coll, cdepth, speed_ms)
             crashed = collided or self._off_t[i] > self.cfg.crash_grace_s
 
             finished = s >= self.finish_s and self._prev_s[i] < self.finish_s
@@ -353,6 +365,7 @@ class AcVecEnv:
     def _begin_episode(self, i: int, s: float, coll: int) -> None:
         self._prev_s[i] = s
         self._prev_coll[i] = coll
+        self._hit_t[i] = -1.0
         self._episode_t[i] = 0.0
         self._off_t[i] = 0.0
         self._stuck_t[i] = 0.0
@@ -389,6 +402,26 @@ class AcVecEnv:
         b = int(max(0.0, s_m) // self.CRASH_BIN_M)
         row = self.crash_bins.setdefault(b, {"offtrack": 0, "collision": 0, "stuck": 0})
         row[why] += 1
+
+    def _collision(self, i: int, coll: int, depth: float, speed_ms: float) -> bool:
+        """True if a contact was a real impact, not a scrape (see EnvConfig)."""
+        c = self.cfg
+        touching = coll > self._prev_coll[i] and depth > c.collision_min_depth_m
+        if touching and depth > c.collision_hard_depth_m:
+            self._hit_t[i] = -1.0
+            return True
+        if self._hit_t[i] < 0.0:
+            if not touching:
+                return False
+            self._hit_t[i], self._hit_speed[i] = 0.0, speed_ms
+        else:
+            self._hit_t[i] += self.dt
+        if self._hit_speed[i] - speed_ms > c.collision_speed_loss_ms:
+            self._hit_t[i] = -1.0
+            return True
+        if self._hit_t[i] > c.collision_window_s:
+            self._hit_t[i] = -1.0
+        return False
 
     def _record_episode(self, i: int, finished: bool) -> None:
         self._completed.append(
