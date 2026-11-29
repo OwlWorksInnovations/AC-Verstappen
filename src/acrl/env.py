@@ -38,7 +38,10 @@ class EnvConfig:
 
     max_episode_s: float = 300.0
 
-    stuck_speed_ms: float = 1.0
+    # Crawling counts as stuck: below ~11 km/h for 4 s ends the run with the
+    # crash penalty (a collapsed policy once learned to coast at ~12 km/h,
+    # which avoided every penalty). Akina's tightest hairpins are ~35 km/h.
+    stuck_speed_ms: float = 3.0
     stuck_seconds: float = 4.0
 
     # A wheel dipping onto a kerb for one frame is not a crash.
@@ -345,6 +348,8 @@ class AcVecEnv:
             info["off_track"][i] = off
             self._accumulate(i, reward[i])
 
+            if stuck and not (finished or crashed):
+                reward[i] -= self.cfg.reward.crash / self.cfg.reward.scale
             if finished or crashed or stuck:
                 terminated[i] = True
                 info["finished"][i] = finished
