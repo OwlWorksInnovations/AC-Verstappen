@@ -38,6 +38,12 @@ class Spline:
     right_vec: np.ndarray  # (N, 3)
     curvature: np.ndarray  # (N,) 1/m, signed
 
+    def __post_init__(self) -> None:
+        # Python-list copies for the per-car hot path in project().
+        self._pos_l = self.pos.tolist()
+        self._tan_l = self.tangent.tolist()
+        self._right_l = self.right_vec.tolist()
+
     # -- construction -------------------------------------------------------
 
     @classmethod
@@ -216,17 +222,23 @@ class Spline:
         Uses the car's own reported spline position to pick the reference frame,
         so it stays correct even when the car is far off the racing line.
         """
+        # Plain-float maths: this runs 39 x 60 times a second on the control
+        # thread, and numpy's per-call overhead on 3-vectors (np.cross alone
+        # was a third of the tick) starves the learner thread of the GIL.
         i = self._index(spline_pos)
-        centre = self.pos[i]
-        lateral = float(np.dot(np.asarray(world_pos, dtype=np.float64) - centre, self.right_vec[i]))
+        cx, cy, cz = self._pos_l[i]
+        rx, ry, rz = self._right_l[i]
+        tx, ty, tz = self._tan_l[i]
+        px, py, pz = (float(v) for v in world_pos)
+        lateral = (px - cx) * rx + (py - cy) * ry + (pz - cz) * rz
 
-        t = self.tangent[i]
-        fwd = np.asarray(look, dtype=np.float64)
-        n = np.linalg.norm(fwd)
+        fx, fy, fz = (float(v) for v in look)
+        n = math.sqrt(fx * fx + fy * fy + fz * fz)
         if n < 1e-6:
             return lateral, 0.0
-        fwd = fwd / n
-        heading = math.atan2(float(np.dot(np.cross(t, fwd), UP)), float(np.dot(t, fwd)))
+        fx, fy, fz = fx / n, fy / n, fz / n
+        # (t x f) . UP with UP = (0, 1, 0)
+        heading = math.atan2(tz * fx - tx * fz, tx * fx + ty * fy + tz * fz)
         return lateral, heading
 
     def sample_world(self, spline_pos: float) -> tuple[np.ndarray, np.ndarray]:

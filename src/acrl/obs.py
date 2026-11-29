@@ -144,7 +144,8 @@ def extract(
     out[i] = float(prev_action[1]); i += 1
     out[i] = float(prev_action[2]); i += 1
 
-    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    out[~np.isfinite(out)] = 0.0
+    return out
 
 
 def obs_from_recording(
@@ -221,4 +222,5 @@ def obs_from_recording(
     out[idx["prev_throttle"]] = float(prev_action[1])
     out[idx["prev_brake"]] = float(prev_action[2])
 
-    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    out[~np.isfinite(out)] = 0.0
+    return out

@@ -84,7 +84,7 @@ def compute(
     `ds` is centreline progress in metres over the step (already wrap-corrected
     by the env). Positive is forward.
     """
-    ds = float(np.clip(ds, cfg.progress_clip_min, cfg.progress_clip_max))
+    ds = min(max(float(ds), cfg.progress_clip_min), cfg.progress_clip_max)
     r = cfg.progress * ds
 
     r -= cfg.lateral * (lateral / cfg.lateral_scale) ** 2
@@ -93,8 +93,8 @@ def compute(
     d_steer = abs(float(action[0]) - float(prev_action[0]))
     r -= cfg.steer_rate * d_steer
 
-    d_act = np.asarray(action, dtype=np.float64) - np.asarray(prev_action, dtype=np.float64)
-    r -= cfg.action_change * float(np.dot(d_act, d_act))
+    d0, d1, d2 = (float(a) - float(b) for a, b in zip(action, prev_action))
+    r -= cfg.action_change * (d0 * d0 + d1 * d1 + d2 * d2)
 
     if rear_nd_slip < cfg.understeer_rear_grip:
         over = front_nd_slip - cfg.understeer_threshold
