@@ -203,3 +203,16 @@ python -m acrl mock --cars 4 --steps 2000 --print-every 500
 ## License
 
 No license file is included yet. Add one before publishing.
+
+## 80 cars per session (extra pit boxes)
+
+Akina ships with 40 pit boxes, which caps a session at 39 AI. CSP's custom AI
+has no 40-car limit, so the training setup adds 40 more pits:
+
+1. `tools/track/make_extra_pits.py <track>/pits_down.kn5 <track>/pits_acrl_extra.kn5 <track>/akina_downhill/ai/fast_lane.ai`
+   clones the pits file, renames `AC_PIT_0..39` to `AC_PIT_40..79` and places them along the road.
+2. `models_akina_downhill.ini` gets a `[MODEL_11] FILE=pits_acrl_extra.kn5` entry and
+   `ui/akina_downhill/ui_track.json` gets `"pitboxes": "80"` (originals backed up as `*.acrl-backup`).
+
+Measured: 79 AI at 59.5 steps/s, CPU ~95%, learner ~22 updates/s with `updates_per_step = 0.4`.
+A Steam "verify game files" undoes step 2; re-apply it if the launcher warns about pit boxes.
