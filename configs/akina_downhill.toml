@@ -61,7 +61,7 @@ log_std_min = -5.0
 log_std_max = 1.0
 
 [train]
-total_steps = 2000000
+total_steps = 0              # 0 = train until you stop it (Stop-ACRL.cmd)
 seed = 0
 run_dir = "runs/sac"
 log_every = 500

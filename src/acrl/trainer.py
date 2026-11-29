@@ -213,7 +213,7 @@ class Trainer:
             self._stop.set()
 
     def _control_loop(self, obs, total, print_every, save_every, stop_file) -> str:
-        while self.env_steps < total:
+        while total <= 0 or self.env_steps < total:
             if self.env_steps % 30 == 0 and stop_file.exists():
                 return "stop requested"
             if self._learner_err is not None:
