@@ -335,6 +335,8 @@ class AcVecEnv:
                 speed_ms=speed_ms,
                 crashed=crashed,
                 finished=finished,
+                front_nd_slip=max(float(car.wheels[0].nd_slip), float(car.wheels[1].nd_slip)),
+                rear_nd_slip=max(float(car.wheels[2].nd_slip), float(car.wheels[3].nd_slip)),
             )
 
             info["progress_m"][i] = ds

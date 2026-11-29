@@ -33,6 +33,16 @@ class RewardConfig:
     steer_rate: float = 0.05  # per |d steer|
     action_change: float = 0.02  # per ||d action||^2
 
+    # Understeer: front tyres past peak grip (normalised slip > threshold)
+    # while the rear still grips. Steering lock the fronts cannot use only
+    # scrubs speed. Rear sliding (drift, countersteer) is never penalised, so
+    # a drifting line stays open if it turns out faster. Per step:
+    #   understeer * min(front_nd - threshold, cap), only if rear_nd < rear_grip
+    understeer: float = 0.05
+    understeer_threshold: float = 1.2
+    understeer_cap: float = 2.0
+    understeer_rear_grip: float = 1.0
+
     # Terminal / event terms.
     crash: float = 50.0
     off_track: float = 3.0  # per step with a wheel off valid surface
@@ -66,6 +76,8 @@ def compute(
     speed_ms: float,
     crashed: bool,
     finished: bool,
+    front_nd_slip: float = 0.0,
+    rear_nd_slip: float = 0.0,
 ) -> tuple[float, RewardInfo]:
     """Reward for one control step.
 
@@ -83,6 +95,11 @@ def compute(
 
     d_act = np.asarray(action, dtype=np.float64) - np.asarray(prev_action, dtype=np.float64)
     r -= cfg.action_change * float(np.dot(d_act, d_act))
+
+    if rear_nd_slip < cfg.understeer_rear_grip:
+        over = front_nd_slip - cfg.understeer_threshold
+        if over > 0.0:
+            r -= cfg.understeer * min(over, cfg.understeer_cap)
 
     if off_track:
         r -= cfg.off_track
