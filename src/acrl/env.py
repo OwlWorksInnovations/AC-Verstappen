@@ -49,6 +49,11 @@ class EnvConfig:
     # 0.044 m lip at ~3678 m ended runs of cars driving straight at 95 km/h).
     # A contact only counts as a crash if it is deep, or if within
     # `collision_window_s` it costs more speed than braking alone could.
+    # Steering rate limit, in normalised units (-1..1) per second. 6.0 means
+    # centre to full lock in ~0.17 s and lock to lock in ~0.33 s: fast enough
+    # to catch a slide, too slow for the 60 Hz left-right flicking. 0 = off.
+    max_steer_rate: float = 6.0
+
     collision_min_depth_m: float = 0.02
     collision_hard_depth_m: float = 0.10
     collision_window_s: float = 0.3
@@ -179,6 +184,13 @@ class AcVecEnv:
     def step(self, actions: np.ndarray) -> StepResult:
         actions = np.asarray(actions, dtype=np.float32).reshape(self.n, ACTION_DIM)
         actions = np.clip(actions, [-1.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+        if self.cfg.max_steer_rate > 0.0:
+            # What the car actually gets: steering can only move so far per
+            # tick. The applied action (not the raw one) is what is penalised,
+            # observed next step, and stored for learning.
+            d = self.cfg.max_steer_rate * self.dt
+            prev = self.prev_action[:, 0]
+            actions[:, 0] = np.clip(actions[:, 0], prev - d, prev + d)
 
         valid = ~self._waiting.copy()
 
@@ -358,6 +370,7 @@ class AcVecEnv:
         self.prev_action[started] = 0.0
 
         info["episodes"] = self._episodes.copy()
+        info["applied_action"] = actions
         return StepResult(new_obs, reward, terminated, truncated, valid, info)
 
     # -- episode bookkeeping ------------------------------------------------

@@ -224,6 +224,8 @@ class Trainer:
             # Store only transitions from running cars. Waiting cars are held
             # on the brakes and would teach the policy to stall.
             mask = result.valid
+            # Store what the car actually did (after the steering rate limit).
+            actions = result.info.get("applied_action", actions)
             if mask.any():
                 with self._buf_lock:
                     self.buffer.add(
