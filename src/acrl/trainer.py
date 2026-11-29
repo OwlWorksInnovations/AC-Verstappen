@@ -70,6 +70,12 @@ class Trainer:
         self._learner_err: BaseException | None = None
         self._act_actor = copy.deepcopy(agent.actor) if self.async_learner else agent.actor
 
+        # Centre-line fade state (see TrainConfig.fade_*). Saved in latest.pt.
+        rw = self.env.cfg.reward
+        self._fade_base = (float(rw.lateral), float(rw.heading))
+        self._fade_start: int | None = None
+        self._fade_stable = 0
+
     # -- logging ------------------------------------------------------------
 
     def _log(self, msg: str) -> None:
@@ -95,6 +101,7 @@ class Trainer:
             path,
             extra={
                 "stage": "sac",
+                "fade_start": self._fade_start,
                 "env_steps": self.env_steps,
                 "transitions": self.transitions,
                 "config": {
@@ -149,6 +156,9 @@ class Trainer:
         if buf.exists():
             self.buffer.load(buf)
         self._act_actor.load_state_dict(self.agent.actor.state_dict())
+        fs = payload.get("fade_start")
+        self._fade_start = int(fs) if fs is not None else None
+        self._apply_fade()
         self._log(
             f"resumed from {state}: {self.env_steps} steps, {self.transitions} transitions, "
             f"buffer {len(self.buffer)}, {self.agent.stats.grad_steps} grad steps"
@@ -290,8 +300,35 @@ class Trainer:
 
     # -- metrics ------------------------------------------------------------
 
+    def _apply_fade(self) -> float:
+        """Set the centre-line weights for the current step; returns the scale."""
+        if self._fade_start is None:
+            return 1.0
+        c = self.cfg.train
+        t = min(1.0, max(0.0, (self.env_steps - self._fade_start) / max(1, c.fade_steps)))
+        scale = 1.0 + (c.fade_floor - 1.0) * t
+        rw = self.env.cfg.reward
+        rw.lateral = self._fade_base[0] * scale
+        rw.heading = self._fade_base[1] * scale
+        return scale
+
+    def _update_fade(self, stats: dict) -> None:
+        c = self.cfg.train
+        if not getattr(c, "fade_centre_line", False):
+            return
+        if self._fade_start is None:
+            ended = stats.get("finished", 0) + stats.get("crashed", 0)
+            rate = stats.get("finished", 0) / ended if ended >= 256 else 0.0
+            self._fade_stable = self._fade_stable + 1 if rate >= c.fade_finish_rate else 0
+            if self._fade_stable >= c.fade_stable_reports:
+                self._fade_start = self.env_steps
+                self._log(f"finish rate stable at >= {c.fade_finish_rate:.0%}: "
+                          f"fading centre-line penalties over {c.fade_steps} steps")
+        self._apply_fade()
+
     def _report(self) -> None:
         stats = self.env.stats()
+        self._update_fade(stats)
         sac = self.agent.stats
         recent = self._recent_rewards[-5000:]
         reward_mean = float(np.mean(recent)) if recent else 0.0
@@ -313,6 +350,7 @@ class Trainer:
             "grad_steps": sac.grad_steps,
             "fps": round(fps, 2),
             "elapsed_s": round(elapsed, 1),
+            "centre_line_scale": round(self._apply_fade(), 3),  # last column: older CSVs lack it
         }
         self._record(row)
         self._write_crash_map()

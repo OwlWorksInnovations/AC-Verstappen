@@ -91,6 +91,17 @@ class TrainConfig:
     # Print a progress line every N env steps.
     print_every: int = 2_000
 
+    # Centre-line penalty fade. The reward's `lateral` and `heading` terms
+    # pull the car to the AI line: useful for learning the basics, but they
+    # fight a real racing line. Once the finish rate (last ~512 runs) has been
+    # >= fade_finish_rate for fade_stable_reports reports in a row, both are
+    # ramped linearly to fade_floor x their start value over fade_steps.
+    fade_centre_line: bool = True
+    fade_finish_rate: float = 0.35
+    fade_stable_reports: int = 20
+    fade_steps: int = 300_000
+    fade_floor: float = 0.05
+
 
 @dataclass
 class BCConfig:
