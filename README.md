@@ -1,218 +1,234 @@
-# acrl - GT Sophy-style driver for Assetto Corsa
+# ACRL: a GT Sophy-style driver for Assetto Corsa
 
-This repo builds a **reinforcement-learning driver** for Assetto Corsa's Akina
-downhill in an AE86. The agent talks to the simulator through Custom Shaders
-Patch's Custom AI shared memory - no vJoy, no input injection, no game patches.
+A reinforcement-learning driver for Assetto Corsa: **pk_akina / akina_downhill in an AE86**.
+One AC session runs **79 AI cars** (car-to-car collisions off) and all of them train
+one shared QR-SAC policy. The trained model can then drive **the player car in a
+normal practice session** through a mod (`acrl_driver`) injected by our own mod loader.
 
-The core idea is to run **many independent AE86 agents in one AC session** (39
-is the downhill pit-box limit), with car-car collisions and slipstream disabled,
-and train a single shared policy from the pooled experience.
+| Part | What it does | Uses CSP Custom AI? |
+|---|---|---|
+| Trainer (`src/acrl`, `Start-ACRL-Akina.cmd`) | Trains on Akina with 80 cars, saves and resumes | **Yes** (shared memory for state, controls, teleports, collisions off) |
+| Watch runs (`Drive-ACRL.cmd`) | Python drives AI cars from the start line with the best model | Yes |
+| In-game driver (`assettocorsa_mod_loader/mods/acrl_driver`) | The model drives **your** car in a solo practice, no Python | **No** (reads the car from game memory, patches no game code) |
 
-## What is here
+Tested setup: Windows 11, AC 1.16.4 (`acs.exe` build stamp `5A55E7A8`), CSP 0.3.2-preview2,
+Python 3.12, AMD Ryzen 5 5500 (12 threads), 16 GB RAM. Training is CPU only.
+
+---
+
+## 1. Repository map
 
 | Path | Purpose |
 |---|---|
-| `tools/lua/AiLoop/` | Lua app that teleports each AI car back to the start when it finishes or crashes |
-| `src/acrl/protocol.py` | ctypes structs for CSP's `AcTools.CSP.NewBehaviour.CustomAI.*` MMFs |
-| `src/acrl/bridge.py` | Windows shared-memory bridge (create controls, read state, write SimState) |
-| `src/acrl/mock.py` | Toy bicycle-model simulator with the same MMF interface, for tests |
-| `src/acrl/spline.py` | Track centreline from an AiLoop spline dump; lateral/heading/curvature queries |
-| `src/acrl/obs.py` | Ego-only observation vector (no other cars) |
-| `src/acrl/reward.py` | Progress + smoothness reward, crash/off-track/finish terminals |
-| `src/acrl/env.py` | Vectorised N-car environment with async reset detection |
-| `src/acrl/models.py` | Tanh-Gaussian actor + twin quantile critics |
-| `src/acrl/sac.py` | QR-SAC agent and replay buffer |
-| `src/acrl/bc.py` | Behaviour cloning from `ai_recorder` CSVs |
-| `src/acrl/trainer.py` | Live training loop, metrics, checkpoints |
-| `src/acrl/cli.py` | `probe`, `mock`, `drive`, `train`, `bc`, `record-info` |
-| `configs/akina_downhill.toml` | Default run config |
+| `Start-ACRL-Akina.cmd` / `Stop-ACRL.cmd` / `Drive-ACRL.cmd` | Daily use: start/resume, stop (saves), watch runs |
+| `configs/akina_downhill.toml` | The run config: cars, env, reward, SAC, training |
+| `src/acrl/protocol.py` | ctypes layouts of CSP's `AcTools.CSP.NewBehaviour.CustomAI.*` shared memory |
+| `src/acrl/bridge.py` | Shared-memory bridge: controls, state, SimState (collisions off, time scale), heartbeat |
+| `src/acrl/spline.py` | Track centre line read straight from `ai/fast_lane.ai` (widths, curvature, lateral/heading) |
+| `src/acrl/obs.py` | 43-feature ego-only observation |
+| `src/acrl/reward.py` | Progress reward and penalties (see section 6) |
+| `src/acrl/env.py` | Vectorised N-car env: teleport resets, crash/off-track/stuck rules, steering rate limit, crash map |
+| `src/acrl/models.py`, `sac.py` | Tanh-Gaussian actor, twin quantile critics, QR-SAC, replay buffer |
+| `src/acrl/trainer.py` | Async learner thread, save/resume, backups, best model, centre-line fade |
+| `src/acrl/cli.py` | `python -m acrl probe / train / drive / mock / bc` |
+| `tools/cm-mode/` | Launcher (`start-training.ps1`), stop, drive, installer, Content Manager mode |
+| `tools/acd/` | Unpacks `data.acd`; builds the training car copy `ks_toyota_ae86_acrl` (Street tyres only) |
+| `tools/track/make_extra_pits.py` | Adds 40 pit boxes to Akina so one session holds 80 cars |
+| `tools/export_actor.py`, `tools/verify_cmod_obs.py` | Export the model for the in-game driver; check its C++ port against Python |
+| `assettocorsa_mod_loader/` | C++ mod loader (injector + loader DLL + SDK) and the `acrl_driver` mod. Source only |
+| `docs/ARCHITECTURE.md` | Design notes |
+| `docs/mod-loader-requirements.md` | Everything the trainer needs from the game (for a future CSP-free backend) |
+| `runs/sac/` (not in git) | `latest.pt`, `buffer.npz`, `best.pt`, `checkpoints/`, `metrics.csv`, `crashes.csv` |
 
-## Prerequisites
+---
 
-- **Assetto Corsa** with **Custom Shaders Patch** >= 0.1.78 (0.3.2+ recommended).
-- The track `pk_akina` / layout `akina_downhill`.
-- Windows. The MMF bridge uses the Win32 pagefile API; the mock runs anywhere
-  Python + NumPy run, but the real bridge is Windows-only.
-- Python 3.10+.
+## 2. One-time setup on a new PC
 
-## One-time AC / CSP setup
+Do all of this with **Assetto Corsa closed**.
 
-Do these with Assetto Corsa **closed** (AC rewrites some cfg files on exit).
-
-1. **Custom AI enabled** - in
-   `assettocorsa/extension/config/new_behaviour.ini`:
-
-   ```ini
-   [CUSTOM_AI]
-   ENABLED=1
+1. **Python**
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   pip install -r requirements.txt
+   pip install -e .
+   python -m pytest -q          # 8 tests, no AC needed
    ```
-
-2. **No slipstream** - in `Documents/Assetto Corsa/cfg/assists.ini`:
-
-   ```ini
-   SLIPSTREAM=0
-   ```
-
-   If you use Content Manager, also set its Slipstream slider to `0x`.
-
-3. **Track permissions** - in
-   `content/tracks/pk_akina/<layout>/data/surfaces.ini` add (once):
-
+2. **CSP Custom AI** on: `assettocorsa/extension/config/new_behaviour.ini` → `[CUSTOM_AI] ENABLED=1`.
+3. **Track permissions** in `content/tracks/pk_akina/akina_downhill/data/surfaces.ini`:
    ```ini
    [_EXTRA_PERMISSIONS]
    ALLOW_CUSTOM_AI_MANIPULATION=1
    ```
+   and on `[SURFACE_0]`: `WAV_PITCH=extended-0`.
+4. **Assists** (`Documents/Assetto Corsa/cfg/assists.ini`): `SLIPSTREAM=0`, `DAMAGE=0`, `TYRE_WEAR=0` recommended.
+5. **80 cars**: add 40 pit boxes (section 8). Without this the launcher caps at 39 AI.
+6. **Launcher install** (optional, adds the CM mode and a desktop shortcut): `powershell -File tools\cm-mode\install.ps1`.
+7. **Settings**: `tools/cm-mode/acrl-akina/settings.ini` (`CAR_ID=ks_toyota_ae86`, `AI_CARS=79`,
+   `TYRES=Street`, `LOW_GRAPHICS=1`, `TIME_SCALE=1.0`).
 
-   and on `SURFACE_0` set:
+The training car `ks_toyota_ae86_acrl` and the spline CSV `spline/akina_downhill.csv` are generated
+automatically on the first start.
 
-   ```ini
-   WAV_PITCH=extended-0
-   ```
+---
 
-4. **Tyre wear off** for long training runs: `TYRE_WEAR=0` in `assists.ini`.
-   Wear is non-stationary and `physics.resetCarState` does not reset tyres.
-
-5. **Install the AiLoop app** - copy `tools/lua/AiLoop/` to
-   `assettocorsa/apps/lua/AiLoop/` and enable it in the in-game Lua apps list.
-   It writes `spline/akina_downhill.csv` on first session start; copy that file
-   into this repo's `spline/` directory (or point `spline.dump_path` at it).
-
-## Daily use: start, pause, resume
+## 3. Daily use
 
 | Action | How |
 |---|---|
-| Start or resume | Double-click `Start-ACRL-Akina.cmd`. It launches AC (you + 39 AI on Street tyres, low graphics, unneeded apps off) and the trainer **resumes from `runs/sac/latest.pt`** if it exists. |
-| Pause / stop | Double-click `Stop-ACRL.cmd`. The trainer saves networks, optimizer state and the replay buffer, then AC is closed and your graphics/apps are restored. |
-| Watch a run | Stop training, then double-click `Drive-ACRL.cmd`. One AI car drives the latest model from the start line, over and over, and each finish time or crash point is printed. Nothing is learned. Options: `-Cars 5`, `-Checkpoint runs/sac/final.pt`. |
-| Start over | `python -m acrl train --fresh` (or move `runs/sac` aside). |
+| **Start / resume training** | Double-click `Start-ACRL-Akina.cmd`. AC starts with you + 79 AI; the trainer **resumes from `runs/sac/latest.pt`** if it exists. |
+| **Pause / stop** | Double-click `Stop-ACRL.cmd`. The trainer saves networks, optimizers and the replay buffer, then AC closes and your graphics/apps come back. |
+| **Watch runs** | Stop training, then `Drive-ACRL.cmd` (uses `runs/sac/best.pt`). Prints each finish time or crash point. `-Cars 5`, `-Checkpoint <file>`. |
+| **In-game driver** | Section 9. |
+| **Start over** | `python -m acrl train --fresh` (or move `runs/sac` aside). |
 
-Safety nets: full state is also saved every `train.save_every` steps (~7 min), on
-Ctrl+C, and automatically if AC closes or crashes (no new physics data for 30 s).
-Pausing AC with Esc for more than 30 s also counts, so use Stop instead.
-`buffer.npz` grows to ~360 MB when the 1M-transition buffer is full.
+What the launcher does: writes `race.ini` (Track Day, you + N AI), rebuilds the training car,
+switches to a low-graphics preset and turns unneeded apps off (CSP AI audio/textures too, so the
+world renders **pink** during training), probes the shared memory, then runs `python -m acrl train`.
+Everything it changed is restored by a hidden watcher when `acs.exe` exits.
 
-## Python setup
+Training runs until you stop it (`train.total_steps = 0`).
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-pip install -e .
-```
+### Saving, backups and the best model
 
-PyTorch is required for `bc`, `train` and `drive --checkpoint`. The protocol,
-mock and probe commands only need NumPy.
+- `latest.pt` + `buffer.npz`: full state, every 25k steps, on Stop, Ctrl+C, or when AC stops
+  updating for 30 s (crash/close). Pausing AC with Esc for 30 s also stops training; use Stop.
+- `checkpoints/step_*.pt`: a copy of the model every 100k steps, for rolling back.
+- `best.pt`: saved whenever the finish rate (mean of 5 reports) beats the previous best.
+- Roll back: stop training, move `latest.pt` and `buffer.npz` aside, copy the backup to
+  `latest.pt`, start. Start with an empty buffer after any reward change.
 
-## Verify the stack (no AC required)
+### Reading progress
 
-```powershell
-python -m pytest
-python -m acrl mock --cars 8 --steps 20000
-```
+`runs/sac/metrics.csv` (one row per 2000 steps). Useful columns: `finished` / `crashed`
+(of the last ~512 runs), `ep_return_mean`, `critic_loss`, `q_mean`, `alpha`, `fps` (steps/s),
+`centre_line_scale`. `runs/sac/crashes.csv` lists crash locations per 100 m with the cause.
 
-The mock runs a toy bicycle model over a synthetic spline and exercises the same
-env/reward/buffer/SAC code path as the live session.
+Healthy: `q_mean` about 8–17 and flat, `critic_loss` about 0.5–2. A steady climb of `q_mean`
+past ~20 with rising critic loss and cars coasting at ~15 km/h is the collapse seen earlier
+(section 10).
 
-## Live session workflow
+---
 
-Start AC in a **Practice / Track day** session on `pk_akina/akina_downhill` with
-as many AE86s as you want to train (up to 39). Enable the **AI Loop** app.
-Collisions/slipstream should already be off via config; the bridge also sets
-`SimState.v1.disable_collisions = true`.
+## 4. How training works
 
-```powershell
-# 1. Confirm the MMFs are alive.
-python -m acrl probe --cars 4 --config configs/akina_downhill.toml
+- **Resets**: Python owns them. A crashed/finished car brakes, is teleported (`teleport_to=2`) to a
+  random point between the start and 90% of the track, and starts a new run after settling.
+  Initial teleports are staggered 2 cars per tick.
+- **Control**: 60 Hz of simulation time, actions = steer -1..1, throttle 0..1, brake 0..1,
+  auto-shift. Steering is **rate-limited** to 6.0 per second (lock to lock ~0.33 s). The replay
+  buffer stores the policy's **raw** action; the limit is part of the environment.
+- **Learner**: async thread, 4 torch threads, batch 512, capped at `train.updates_per_step = 0.4`
+  per env step (~22 updates/s with 79 cars). Uncapped it diverged.
+- **Entropy floor**: `sac.alpha_min = 0.01` stops alpha collapsing.
 
-# 2. (Optional) Behaviour-clone from ai_recorder CSV laps.
-python -m acrl bc --recordings "C:\Users\<you>\Documents\Assetto Corsa\ai_laps\*.csv" `
-                  --config configs/akina_downhill.toml
+### Episode end rules (`env.py`)
 
-# 3. Fine-tune with QR-SAC.
-python -m acrl train --bc runs/bc/bc.pt --config configs/akina_downhill.toml
+| Rule | Condition |
+|---|---|
+| Off track | fewer than 2 wheels on `IS_VALID_TRACK` surfaces (gutters count as track, grass doesn't), or centre beyond AI-line width + 0.8 m, for > 0.25 s |
+| Collision | contact deeper than 0.10 m, or contact that costs > 4 m/s within 0.3 s (scrapes on gutter lips don't count) |
+| Stuck / crawling | under 3 m/s (~11 km/h) for 4 s; gets the crash penalty |
+| Finish | reaches 99.5% of the track |
 
-# 4. Watch it drive.
-python -m acrl drive --checkpoint runs/sac/final.pt --cars 1 --config configs/akina_downhill.toml
-```
+---
 
-## How resets work
+## 5. Observation (43 features, `obs.py`)
 
-`AiLoop` owns resets. When a car finishes or crashes it brakes to a stop and
-teleports back to the start line; the Python env detects the resulting
-`spline_position` jump, emits a terminal transition, marks the car `WAITING`,
-and resumes it when the spline normalises. **Do not** also send
-`teleport_to`/`teleport_pos` from Python while AiLoop is active.
+Speed, local velocity (x, y, z), yaw rate, lateral/longitudinal g, steering (wheel degrees / 450),
+throttle, brake, gear, rpm; spline position, lateral offset, heading error, left/right width,
+distance to finish; curvature at 0/5/15/30/60 m ahead; per wheel: slip angle, slip ratio, load,
+normalised slip (`nd_slip`, 1.0 = peak grip); valid-surface wheel mask; previous applied action.
+Ego only: the agent never sees other cars.
 
-## Observation / action
+## 6. Reward (`reward.py`, values in the TOML)
 
-Action (3 floats, per car, per control tick):
+Per step: `+ progress (metres along the AI line)`
+`- lateral (0.02) - heading (0.5)` centre-line pull, faded to 50% once finishes are stable
+`- steer_rate (0.2) * |Δ applied steer| - action_change (0.02) * |Δ action|²`
+`- steer_excess (0.5) * |requested - applied steer|` (stops "full lock + limiter" zig-zag)
+`- understeer (0.02) * min(front nd_slip - 1.2, 2)` only while rear nd_slip < 1.0 (drifts are free)
+`- off_track (3)` per step off, `- crash (50)`, `+ finish (100)`.
 
-| name | range | notes |
-|---|---:|---|
-| `steer` | [-1, 1] | normalised steering input |
-| `throttle` | [0, 1] | |
-| `brake` | [0, 1] | |
+Centre-line fade (`train.fade_*`): once ≥ 35% of runs finish for 20 reports in a row, `lateral`
+and `heading` ramp to 50% over 600k steps. A full fade to 5% was tried and cut finishes from ~60% to ~15%.
 
-Observation is **ego-only** - no other-car state. See `src/acrl/obs.py` for the
-exact 43-dim layout. It includes speed, local velocity, yaw rate, accelerations,
-normalised steer angle, gear/rpm, spline progress, lateral offset, heading error,
-track width, distance to finish, lookahead curvature at 0/5/15/30/60 m, four
-wheel slip/load channels, and the previous action.
+---
 
-`steer` in the observation is the wheel angle divided by
-`env.steer_lock_deg` (default 450). Calibrate this against the AE86 by logging
-`ac.getCar(0).steer` at full lock.
+## 7. Performance notes (what was tried)
 
-## Reward
+- CPU bound: AC ~1/3, learner the rest. Real time caps data at 60 env steps/s.
+- 80 cars in one session doubles data at the same speed (section 8).
+- `time_scale` 1.3 runs the sim 1.31x but starves the learner; left at 1.0.
+- GPU (RX 5700, DirectML) is slower than the CPU for these small networks; ROCm/ZLUDA don't support RDNA1 on Windows.
+- Lock-step stepping via the mod loader works but 80-car physics is CPU bound (~0.3x real time),
+  and the loader can't disable collisions under CSP, so the trainer stays on CSP.
 
-The reward is progress along the centreline in metres (clipped), minus quadratic
-lateral/heading penalties, steer-rate/action-change smoothness penalties, and
-off-track/reverse/crash/finish terms. It is divided by `reward.scale` (default
-1.0, i.e. metres). See `src/acrl/reward.py`.
+---
 
-## Known limitations / risks
+## 8. 80 cars per session (extra pit boxes)
 
-- **No live verification in this environment.** The code is unit-tested against
-  the mock and the struct layouts are asserted against the CSP spec, but I have
-  not driven a real AC session from here. Treat the first `probe` as the real
-  integration test.
-- **`wheels_valid_surface` is not off-track.** Grass is a valid surface. Off-
-  track is computed geometrically from the spline width.
-- **AI cars have 120% grip by default.** Call
-  `physics.setExtraAIGrip(carIndex, 1.0)` from a Lua app (or the CSP config) for
-  realistic grip before trusting lap times.
-- **Tyre wear/fuel are non-stationary.** Disable wear; decide whether to refuel
-  on reset or treat fuel as part of the episode.
-- **BC observation is partial.** `ai_recorder` does not log wheel slip/load, so
-  those observation slots are zero during BC. SAC fine-tuning sees the real
-  signals.
-- **The `.ai` fast lane is not parsed here.** The env uses an AiLoop spline
-  CSV dump (`spline_pos,x,y,z,left,right`). If you want to avoid the dump step,
-  add a `fast_lane.ai` reader - the file format is not stable enough for me to
-  guess confidently from bytes alone.
-- **Steer normalisation.** `cai_car_data.steer` is degrees of steering wheel,
-  not the -1..1 input. Set `env.steer_lock_deg` to your car's lock.
-
-## Development
+Akina ships with 40 pit boxes (39 AI). CSP Custom AI has no 40-car limit, so 40 pits are added:
 
 ```powershell
-python -m pytest -q
-python -m acrl mock --cars 4 --steps 2000 --print-every 500
+$t = "<AC>\content\tracks\pk_akina"
+copy "$t\models_akina_downhill.ini" "$t\models_akina_downhill.ini.acrl-backup"
+copy "$t\ui\akina_downhill\ui_track.json" "$t\ui\akina_downhill\ui_track.json.acrl-backup"
+python tools\track\make_extra_pits.py "$t\pits_down.kn5" "$t\pits_acrl_extra.kn5" "$t\akina_downhill\ai\fast_lane.ai"
 ```
+Then append to `models_akina_downhill.ini`:
+```ini
+[MODEL_11]
+FILE=pits_acrl_extra.kn5
+POSITION=0,0,0
+ROTATION=0,0,0
+```
+and set `"pitboxes": "80"` in `ui/akina_downhill/ui_track.json`.
+A Steam "verify game files" undoes this; redo it if the launcher warns about pit boxes.
+
+---
+
+## 9. In-game driver (the model drives your car)
+
+Details in `assettocorsa_mod_loader/mods/acrl_driver/README.md`. In short:
+
+1. Build the loader and mods (VS 2022 Build Tools, x64 prompt):
+   ```
+   cd assettocorsa_mod_loader
+   cmake -S . -B out -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
+   cmake --build out
+   ```
+2. Export the model: `python tools\export_actor.py --out "<AC>\cmods\acrl_actor.bin"` (uses `runs/sac/best.pt`).
+3. Copy `acrl_driver.dll` into `<AC>\cmods\`. Keep the empty file `<AC>\cmods\acrl_bridge.off`
+   so the loader skips its own bridge hooks (they trigger CSP's integrity warning).
+4. Run `cmod_injector.exe` (needed before **every** AC start), then start a solo practice on
+   pk_akina/akina_downhill in the AE86 with automatic gearbox.
+5. **F8** = AI driver on/off, **F9** = back to the start line (or write `on`/`off`/`reset` into
+   `cmods\acrl_driver.cmd`). Off track or stuck → back to the start line automatically.
+
+It reads the car straight from game memory and swaps one entry in the player controls object's
+function table on the heap, so **no game code is patched and CSP shows no integrity warning**.
+It is tied to `acs.exe` build `5A55E7A8` (offsets in `assettocorsa_mod_loader/re/FINDINGS.md`).
+Don't replace the DLL while AC is running. Last test (model at 38% finish rate): two runs, off
+track at 43.6% and 40.3%; `Drive-ACRL` reached ~50% with the same model, so its inputs may still
+differ slightly (spline position is computed by the mod, steer/gear units unchecked).
+
+---
+
+## 10. Troubleshooting and lessons learned
+
+| Symptom | Cause / fix |
+|---|---|
+| AC crashes while loading (`CarAvatar::CarAvatar` or `DriverModel::DriverModel` in the CSP log) for the training car only | Broken training-car state after driving it as the player. Fix: delete `content/cars/ks_toyota_ae86_acrl` (the launcher rebuilds it) and `Documents/Assetto Corsa/setups/ks_toyota_ae86_acrl`; if it persists, restore the track from `*.acrl-backup` and redo section 8. |
+| Trainer never attaches, CSP config shows `[BASIC] ENABLED=0` in `new_behaviour.ini` | Fixed launcher bug (only `*_fx.ini` get the effects switch now). Restore `new_behaviour.ini` from `.acrl-user`. |
+| Cars coast at ~15 km/h, `q_mean` climbs past 20, critic loss rises | Critic over-estimation. Causes found: storing the rate-limited action instead of the raw one (fixed), learner uncapped (fixed). Roll back to a backup. |
+| 12 Hz steering zig-zag on straights | Policy asks for full lock and lets the limiter smooth it; `steer_excess` penalty added. Still being trained out. |
+| Corner cutting | Off-track uses CSP's per-wheel valid-surface mask (≥ 2 wheels). |
+| Collisions with gutter lips end runs | Collision rule needs depth > 0.10 m or a real speed loss. |
+| World is pink during training | Expected: CSP AI textures off to save CPU. Restored when AC closes. |
+
+Always say whether training **resumed** (from N steps) or started over; never delete `runs/`.
 
 ## License
 
-No license file is included yet. Add one before publishing.
-
-## 80 cars per session (extra pit boxes)
-
-Akina ships with 40 pit boxes, which caps a session at 39 AI. CSP's custom AI
-has no 40-car limit, so the training setup adds 40 more pits:
-
-1. `tools/track/make_extra_pits.py <track>/pits_down.kn5 <track>/pits_acrl_extra.kn5 <track>/akina_downhill/ai/fast_lane.ai`
-   clones the pits file, renames `AC_PIT_0..39` to `AC_PIT_40..79` and places them along the road.
-2. `models_akina_downhill.ini` gets a `[MODEL_11] FILE=pits_acrl_extra.kn5` entry and
-   `ui/akina_downhill/ui_track.json` gets `"pitboxes": "80"` (originals backed up as `*.acrl-backup`).
-
-Measured: 79 AI at 59.5 steps/s, CPU ~95%, learner ~22 updates/s with `updates_per_step = 0.4`.
-A Steam "verify game files" undoes step 2; re-apply it if the launcher warns about pit boxes.
+No license file yet. `third_party/` keeps its own licenses (ImGui MIT, MinHook BSD).

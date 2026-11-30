@@ -15,7 +15,7 @@ one AC session to generate experience.
                     │                                              │
 ai_recorder.lua ──► │  car 0..N-1 physics @ 333 Hz                 │
                     │    ▲            │                            │
-AiLoop.lua ───────► │    │ reset      ▼                            │
+acrl.env ────────► │    │ teleport   ▼                            │
                     │    │    AcTools.CSP.NewBehaviour.CustomAI.*  │
                     └────┼────────────┼────────────────────────────┘
                          │            │ named shared memory
@@ -52,7 +52,7 @@ AiLoop.lua ───────► │    │ reset      ▼                   
   physics input struct. It is sample-accurate at 333 Hz, per-car, and does not
   fight the Windows input stack.
 - **Lua resets, Python learns.** The reset decision needs track knowledge and
-  has to run inside the game; AiLoop already solves it. Python only detects the
+  has to run inside the game; it was replaced by Python-side teleports. Python detects the
   resulting spline jump and treats it as a terminal.
 - **Ego-only observation.** Car-car collisions and slipstream are disabled, so
   other cars are not part of the task. Keeping them out of the observation makes
@@ -89,13 +89,13 @@ acceptable BC bootstrap, not a substitute for real RL data.
 
 ## Reset contract
 
-AiLoop teleports cars; the env never teleports. The env considers a car WAITING
-from the moment it emits a terminal until it observes a backward spline jump
-larger than 25% of track length (or `wait_timeout_s` elapses). While WAITING:
-
-- controls = full brake, zero throttle/steer
-- transitions are not added to the replay buffer
-- observation is still produced (so vector shapes stay fixed) but marked invalid
+Python owns resets (the AiLoop Lua app was dropped: it never ran on this CSP
+build). When a car crashes, finishes or gets stuck the env emits a terminal,
+marks it WAITING (full brake, no transitions stored) and writes a teleport
+(`teleport_to=2`, `teleport_pos`, `teleport_dir`, held 3 ticks) to a random
+point between the start and 90% of the track. After 0.6 s settled near the
+target it starts a new episode; if the car is not there after 3 s the teleport
+is resent. Initial teleports are staggered 2 cars per tick.
 
 ## What to verify on the first real run
 
@@ -103,8 +103,8 @@ larger than 25% of track length (or `wait_timeout_s` elapses). While WAITING:
    `spline_position`/speed.
 2. `steer_lock_deg` matches the AE86: log full-lock wheel angle in-game, set
    the config, confirm the obs steer channel hits ~±1.
-3. With AiLoop active, crashing a car produces a WAITING->RUNNING cycle in the
-   trainer log, not a stuck brake.
+3. Crashing a car produces a WAITING->RUNNING cycle (teleport) in the trainer
+   log, not a stuck brake. (Verified.)
 4. `SimState.v1.disable_collisions` actually prevents car-car contact (CSP
    version / surface permissions / session type can all block it).
 5. `physics.setExtraAIGrip(carIndex, 1.0)` is applied if you want realistic
