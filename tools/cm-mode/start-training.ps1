@@ -123,7 +123,9 @@ function Use-TrainingGraphics {
     'MIRROR'       = @{ HQ = 0; SIZE = 0 }
     'POST_PROCESS' = @{ ENABLED = 0; GLARE = 0; QUALITY = 0; DOF = 0; FXAA = 0; RAYS_OF_GOD = 0; HEAT_SHIMMER = 0 }
   }
-  foreach ($f in ($gfxFiles | Where-Object { $_ -like '*\extension\*' })) { Set-IniValues $f @{ 'BASIC' = @{ ENABLED = 0 } } }
+  # Only the per-user effect files; new_behaviour.ini also lives under an
+  # extension folder and ENABLED=0 there switches off CSP custom AI.
+  foreach ($f in ($gfxFiles | Where-Object { $_ -like '*\extension\*_fx.ini' })) { Set-IniValues $f @{ 'BASIC' = @{ ENABLED = 0 } } }
 
   # CSP custom-AI savers: no audio and no textures for AI cars (the world
   # renders pink). Training only; Drive-ACRL keeps them so runs look normal.
