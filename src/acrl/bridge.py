@@ -84,6 +84,7 @@ class ACBridge:
 
         self.sim = p.SharedMemory(p.SIM_STATE_V1, p.SIM_CONTROL_V1_SIZE, p.CaiSimControlV1)
         self.sim.struct.time_scale = float(time_scale)
+        self._time_scale = max(float(time_scale), 1e-3)
         self.sim.struct.extra_sleep_ms = 0
         self.sim.struct.pause = False
         self.sim.struct.disable_collisions = bool(disable_collisions)
@@ -209,7 +210,9 @@ class ACBridge:
                 raise ConnectionError(
                     f"Assetto Corsa stopped updating for {self.stall_s:.0f}s (closed, crashed or paused)"
                 )
-        self._deadline += dt
+        # dt is simulation time; with time_scale > 1 the game runs faster than
+        # the wall clock, so one control tick is dt / time_scale real seconds.
+        self._deadline += dt / getattr(self, "_time_scale", 1.0)
         now = time.perf_counter()
         delay = self._deadline - now
         if delay > 0:
@@ -232,6 +235,7 @@ class ACBridge:
             s.disable_collisions = bool(disable_collisions)
         if time_scale is not None:
             s.time_scale = float(time_scale)
+            self._time_scale = max(float(time_scale), 1e-3)
 
     # -- diagnostics --------------------------------------------------------
 

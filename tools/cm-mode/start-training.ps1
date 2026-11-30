@@ -57,7 +57,8 @@ $gfxFiles = @(
   (Join-Path $docsCfg 'extension\reflections_fx.ini'),
   (Join-Path $docsCfg 'extension\skidmarks_fx.ini'),
   (Join-Path $docsCfg 'extension\rain_fx.ini'),
-  (Join-Path $docsCfg 'python.ini')
+  (Join-Path $docsCfg 'python.ini'),
+  (Join-Path $ac 'extension\config\new_behaviour.ini')
 )
 
 # In-game apps with a per-frame cost that training does not need. Python apps
@@ -123,6 +124,12 @@ function Use-TrainingGraphics {
     'POST_PROCESS' = @{ ENABLED = 0; GLARE = 0; QUALITY = 0; DOF = 0; FXAA = 0; RAYS_OF_GOD = 0; HEAT_SHIMMER = 0 }
   }
   foreach ($f in ($gfxFiles | Where-Object { $_ -like '*\extension\*' })) { Set-IniValues $f @{ 'BASIC' = @{ ENABLED = 0 } } }
+
+  # CSP custom-AI savers: no audio and no textures for AI cars (the world
+  # renders pink). Training only; Drive-ACRL keeps them so runs look normal.
+  if (-not $NoTrain) {
+    Set-IniValues (Join-Path $ac 'extension\config\new_behaviour.ini') @{ 'CUSTOM_AI' = @{ DISABLE_AUDIO = 1; DISABLE_TEXTURES = 1 } }
+  }
 
   # Apps off for the session.
   $py = @{}; foreach ($a in $offPythonApps) { $py[$a] = @{ ACTIVE = 0 } }
