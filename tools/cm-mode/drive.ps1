@@ -1,6 +1,6 @@
 param(
   [int]$Cars = 1,                               # how many AI cars drive the policy
-  [string]$Checkpoint = 'runs/sac/latest.pt',   # the model to drive with
+  [string]$Checkpoint = '',                     # default: runs/sac/best.pt, else latest.pt
   [string]$Config = 'configs/akina_downhill.toml',
   [switch]$NoAC                                  # AC is already open in a session
 )
@@ -17,6 +17,9 @@ Set-Location $root
 $training = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
   Where-Object { $_.CommandLine -match '-m\s+acrl\s+train' }
 if ($training) { throw "Training is running. Double-click Stop-ACRL.cmd first, then run Drive-ACRL.cmd." }
+if (-not $Checkpoint) {
+  $Checkpoint = if (Test-Path 'runs/sac/best.pt') { 'runs/sac/best.pt' } else { 'runs/sac/latest.pt' }
+}
 if (!(Test-Path $Checkpoint)) { throw "No model at $Checkpoint yet. Train first." }
 
 $python = Join-Path $root '.venv\Scripts\python.exe'

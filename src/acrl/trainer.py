@@ -76,6 +76,12 @@ class Trainer:
         self._fade_start: int | None = None
         self._fade_stable = 0
 
+        # Best model by finish rate (mean of the last BEST_WINDOW reports, so
+        # one lucky report does not count). Saved as best.pt; value kept in
+        # latest.pt so a resume does not overwrite a better earlier model.
+        self._recent_rates: list[float] = []
+        self._best_rate = -1.0
+
     # -- logging ------------------------------------------------------------
 
     def _log(self, msg: str) -> None:
@@ -102,6 +108,7 @@ class Trainer:
             extra={
                 "stage": "sac",
                 "fade_start": self._fade_start,
+                "best_rate": self._best_rate,
                 "env_steps": self.env_steps,
                 "transitions": self.transitions,
                 "config": {
@@ -156,6 +163,7 @@ class Trainer:
         if buf.exists():
             self.buffer.load(buf)
         self._act_actor.load_state_dict(self.agent.actor.state_dict())
+        self._best_rate = float(payload.get("best_rate", -1.0))
         fs = payload.get("fade_start")
         self._fade_start = int(fs) if fs is not None else None
         self._apply_fade()
@@ -326,9 +334,28 @@ class Trainer:
                           f"fading centre-line penalties over {c.fade_steps} steps")
         self._apply_fade()
 
+    BEST_FILE = "best.pt"
+    BEST_WINDOW = 5
+
+    def _update_best(self, stats: dict) -> None:
+        ended = stats.get("finished", 0) + stats.get("crashed", 0)
+        if ended < 256:
+            return
+        self._recent_rates.append(stats.get("finished", 0) / ended)
+        self._recent_rates = self._recent_rates[-self.BEST_WINDOW:]
+        if len(self._recent_rates) < self.BEST_WINDOW:
+            return
+        rate = sum(self._recent_rates) / len(self._recent_rates)
+        if rate > self._best_rate:
+            self._best_rate = rate
+            with self._net_lock:
+                self.save(self.BEST_FILE)
+            self._log(f"new best finish rate {rate:.1%} -> {self.run_dir / self.BEST_FILE}")
+
     def _report(self) -> None:
         stats = self.env.stats()
         self._update_fade(stats)
+        self._update_best(stats)
         sac = self.agent.stats
         recent = self._recent_rewards[-5000:]
         reward_mean = float(np.mean(recent)) if recent else 0.0

@@ -34,6 +34,7 @@ lateral_scale = 5.0
 heading = 0.5
 heading_scale = 0.5
 steer_rate = 0.2
+steer_excess = 0.5           # steering asked for beyond the rate limit (0.1 did not stop the 12 Hz weave)
 action_change = 0.02
 crash = 50.0
 off_track = 3.0
