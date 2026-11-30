@@ -72,6 +72,8 @@ device = "auto"
 num_threads = 0
 print_every = 2000
 updates_per_step = 0.4        # learner cap per env step (79 cars: ~24 updates/s, same reuse per transition as 0.2 at 39 cars)
+fade_floor = 0.5              # centre-line penalties fade to half (full fade to 0.05 cut finishes from ~60% to ~15%)
+fade_steps = 600000           # slower ramp
 
 [bc]
 epochs = 50
