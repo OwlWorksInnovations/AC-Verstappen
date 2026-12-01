@@ -509,3 +509,44 @@ def test_sac_explained_variance_and_legacy_stats_load(tmp_path) -> None:
     torch.save(payload, ckpt)
     agent.load(ckpt)
     assert agent.stats.explained_var == 0.0
+
+
+def test_cleanup_stale_pits_missing_legacy_file(tmp_path) -> None:
+    """Rerunning setup on akina_downhill must not fail when legacy pits_acrl_extra.kn5 is gone."""
+    import importlib.util
+    from pathlib import Path
+
+    mod_path = Path(__file__).resolve().parents[1] / "tools" / "track" / "setup_akina_pits.py"
+    spec = importlib.util.spec_from_file_location("setup_akina_pits", mod_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    keep = tmp_path / "pits_acrl_extra_akina_downhill.kn5"
+    old_chunk = tmp_path / "pits_acrl_extra_akina_downhill_2.kn5"
+    keep.write_bytes(b"keep")
+    old_chunk.write_bytes(b"stale")
+
+    stale = mod._cleanup_stale_pits(
+        tmp_path,
+        "pits_acrl_extra_akina_downhill",
+        "akina_downhill",
+        ["pits_acrl_extra_akina_downhill.kn5"],
+        dry_run=False,
+    )
+    assert stale == [old_chunk]
+    assert keep.exists()
+    assert not old_chunk.exists()
+
+    # Also cleans up the legacy file when it does exist.
+    legacy = tmp_path / "pits_acrl_extra.kn5"
+    legacy.write_bytes(b"legacy")
+    stale2 = mod._cleanup_stale_pits(
+        tmp_path,
+        "pits_acrl_extra_akina_downhill",
+        "akina_downhill",
+        ["pits_acrl_extra_akina_downhill.kn5"],
+        dry_run=False,
+    )
+    assert stale2 == [legacy]
+    assert not legacy.exists()

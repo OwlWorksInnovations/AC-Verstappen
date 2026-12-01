@@ -348,6 +348,29 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _cleanup_stale_pits(
+    track_dir: Path,
+    prefix: str,
+    layout: str,
+    extra_files: list[str],
+    dry_run: bool,
+) -> list[Path]:
+    """Remove extra pit KN5 files no longer referenced by the current setup."""
+    managed = set(track_dir.glob(f"{prefix}*.kn5"))
+    if layout == "akina_downhill":
+        # Clean up files written by the pre-interactive version of this tool.
+        legacy = track_dir / "pits_acrl_extra.kn5"
+        if legacy.exists():
+            managed.add(legacy)
+        managed |= set(track_dir.glob("pits_acrl_extra_[0-9]*.kn5"))
+    stale = sorted(managed - {track_dir / name for name in extra_files})
+    for path in stale:
+        if not dry_run:
+            path.unlink(missing_ok=True)
+        print(f"  removed stale {path.name}")
+    return stale
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
@@ -490,16 +513,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         extra_files.append(name)
 
-    managed = set(track_dir.glob(f"{prefix}*.kn5"))
-    if layout == "akina_downhill":
-        # Clean up files written by the pre-interactive version of this tool.
-        managed.add(track_dir / "pits_acrl_extra.kn5")
-        managed |= set(track_dir.glob("pits_acrl_extra_[0-9]*.kn5"))
-    stale = managed - {track_dir / name for name in extra_files}
-    for path in sorted(stale):
-        if not args.dry_run:
-            path.unlink()
-        print(f"  removed stale {path.name}")
+    _cleanup_stale_pits(track_dir, prefix, layout, extra_files, args.dry_run)
 
     # --- track + run config -------------------------------------------------
     entries = _patch_models(models, extra_files, layout, args.dry_run)
