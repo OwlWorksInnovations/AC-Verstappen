@@ -106,6 +106,26 @@ class EnvConfig:
     # A failure this soon after the start is a teleport artefact, not a corner.
     focus_min_dist_m: float = 50.0
 
+    # Static corner-entry curriculum + rolling starts. Spawns a share of
+    # episodes directly at entry/apex states of sharp corners with varied
+    # entry speeds, using a brief automated launch along the spline before
+    # handing control to the policy.
+    corner_resets: bool = True
+    corner_share: float = 0.35
+    corner_curv_threshold: float = 0.012
+    corner_min_sep_m: float = 80.0
+    corner_entry_min_m: float = 20.0
+    corner_entry_max_m: float = 85.0
+    rolling_launch: bool = True
+    corner_speed_min_ms: float = 12.0
+    corner_speed_max_ms: float = 26.0
+    launch_max_s: float = 6.0
+    launch_accel_est_ms2: float = 3.8
+
+    # Track sectors for speed-gated checkpoint bonuses and split-time logging.
+    n_sectors: int = 8
+    sector_bonus_min_dist_m: float = 100.0
+
     reward: RewardConfig = field(default_factory=RewardConfig)
 
 
@@ -148,7 +168,9 @@ class AcVecEnv:
         self._episodes = np.zeros(n, dtype=np.int64)
         self._ep_return = np.zeros(n, dtype=np.float64)
         self._ep_len = np.zeros(n, dtype=np.int64)
+        self._ep_off_steps = np.zeros(n, dtype=np.int64)
         self._completed: deque[dict] = deque(maxlen=512)
+        self._recent_off_steps: deque[tuple[int, int]] = deque(maxlen=2000)
 
         self.steps = 0
         self.total_transitions = 0
@@ -183,6 +205,32 @@ class AcVecEnv:
             float(cfg.random_start_max) * float(cfg.finish_point) * spline.length,
         )
 
+        # Corner-entry curriculum & rolling-launch state.
+        self._corners = spline.find_corners(
+            min_curv=float(cfg.corner_curv_threshold),
+            min_separation_m=float(cfg.corner_min_sep_m),
+            lo_m=self._start_lo_s + 20.0,
+            hi_m=self._start_hi_s,
+        )
+        self._launching = np.zeros(n, dtype=bool)
+        self._launch_t = np.zeros(n, dtype=np.float64)
+        self._launch_release_s = np.zeros(n, dtype=np.float64)
+        self._launch_target_v = np.zeros(n, dtype=np.float64)
+        self._launch_action = np.zeros((n, ACTION_DIM), dtype=np.float32)
+        self._ep_rolled = np.zeros(n, dtype=bool)
+        self._ep_init_action = np.zeros((n, ACTION_DIM), dtype=np.float32)
+
+        # Sector boundaries and split-time tracking.
+        self.n_sectors = max(1, int(cfg.n_sectors))
+        self._sector_edges = np.linspace(self._start_lo_s, self.finish_s, self.n_sectors + 1)
+        self._sector_idx = np.zeros(n, dtype=np.int64)
+        self._sector_seg_s = np.zeros(n, dtype=np.float64)
+        self._sector_seg_t = np.zeros(n, dtype=np.float64)
+        self._sector_full = np.zeros(n, dtype=bool)
+        self._sector_splits: list[deque[float]] = [
+            deque(maxlen=256) for _ in range(self.n_sectors)
+        ]
+
     # -- helpers ------------------------------------------------------------
 
     def _read(self, i: int):
@@ -216,8 +264,17 @@ class AcVecEnv:
             self._stuck_t[i] = 0.0
             self._waiting[i] = False
             self._wait_t[i] = 0.0
+            self._launching[i] = False
+            self._launch_t[i] = 0.0
+            self._launch_release_s[i] = 0.0
+            self._launch_target_v[i] = 0.0
+            self._launch_action[i] = 0.0
+            self._ep_rolled[i] = False
+            self._ep_init_action[i] = 0.0
             self._ep_return[i] = 0.0
             self._ep_len[i] = 0
+            self._ep_off_steps[i] = 0
+            self._init_sector(i, s)
             if self._can_teleport:
                 # Cars spawn in the pits; put every one on the road first,
                 # two cars per control tick.
@@ -226,6 +283,47 @@ class AcVecEnv:
         self.prev_action[:] = 0.0
         self.steps = 0
         return self.obs.copy()
+
+    def _compute_launch_action(
+        self, i: int, sp: float, lateral: float, heading: float, speed_ms: float
+    ) -> np.ndarray:
+        """Simple spline-following controller used only during rolling-start launch."""
+        curv = self.spline.curvature_at(sp, 10.0)
+        steer = float(np.clip(-0.22 * lateral - 1.5 * heading + 6.0 * curv, -1.0, 1.0))
+        if self.cfg.max_steer_rate > 0.0:
+            d = self.cfg.max_steer_rate * self.dt
+            prev = float(self._launch_action[i, 0])
+            steer = float(np.clip(steer, prev - d, prev + d))
+        dv = float(self._launch_target_v[i] - speed_ms)
+        if dv > 0.5:
+            throttle = min(1.0, 0.35 + 0.3 * dv)
+            brake = 0.0
+        elif dv < -1.5:
+            throttle = 0.0
+            brake = min(0.8, -0.15 * dv)
+        else:
+            throttle = 0.25
+            brake = 0.0
+        return np.array([steer, throttle, brake], dtype=np.float32)
+
+    def _step_sectors(self, i: int, s: float) -> float | None:
+        """Advance sector state on forward progress; return speed if a bonus boundary was crossed."""
+        bonus_speed: float | None = None
+        k = int(self._sector_idx[i])
+        while k < self.n_sectors and s >= self._sector_edges[k + 1]:
+            edge_s = float(self._sector_edges[k + 1])
+            seg_dist = edge_s - float(self._sector_seg_s[i])
+            seg_dt = float(self._episode_t[i] - self._sector_seg_t[i])
+            if seg_dist >= self.cfg.sector_bonus_min_dist_m and seg_dt > 0.0:
+                bonus_speed = seg_dist / max(seg_dt, self.dt)
+            if self._sector_full[i] and seg_dt > 0.0:
+                self._sector_splits[k].append(seg_dt)
+            k += 1
+            self._sector_idx[i] = k
+            self._sector_seg_s[i] = edge_s
+            self._sector_seg_t[i] = float(self._episode_t[i])
+            self._sector_full[i] = True
+        return bonus_speed
 
     def step(self, actions: np.ndarray) -> StepResult:
         actions = np.asarray(actions, dtype=np.float32).reshape(self.n, ACTION_DIM)
@@ -239,11 +337,16 @@ class AcVecEnv:
             prev = self.prev_action[:, 0]
             actions[:, 0] = np.clip(actions[:, 0], prev - d, prev + d)
 
-        valid = ~self._waiting.copy()
+        valid = ~(self._waiting | self._launching)
 
         for i in range(self.n):
             if self._waiting[i]:
                 self.backend.write_controls(self.cars[i], 0.0, 0.0, 1.0)
+            elif self._launching[i]:
+                la = self._launch_action[i]
+                self.backend.write_controls(
+                    self.cars[i], float(la[0]), float(la[1]), float(la[2])
+                )
             else:
                 self.backend.write_controls(
                     self.cars[i],
@@ -254,7 +357,8 @@ class AcVecEnv:
 
         self.backend.advance(self.dt)
         self.steps += 1
-        self.total_transitions += int(valid.sum())
+        n_valid = int(valid.sum())
+        self.total_transitions += n_valid
 
         n = self.n
         new_obs = np.empty((n, obs_mod.OBS_DIM), dtype=np.float32)
@@ -262,6 +366,7 @@ class AcVecEnv:
         terminated = np.zeros(n, dtype=bool)
         truncated = np.zeros(n, dtype=bool)
         started = np.zeros(n, dtype=bool)
+        off_valid_count = 0
 
         info = {
             "progress_m": np.zeros(n),
@@ -284,7 +389,7 @@ class AcVecEnv:
             cdepth = float(car.collision_depth)
             length = self.spline.length
 
-            # ---- WAITING: hold the brakes until AiLoop teleports the car ----
+            # ---- WAITING: hold the brakes until teleport completes ----
             if self._waiting[i] and self._can_teleport:
                 if self._tp_delay[i] > 0:
                     self._tp_delay[i] -= 1
@@ -298,13 +403,26 @@ class AcVecEnv:
                 if self._wait_t[i] >= self.cfg.teleport_settle_s and near:
                     self._waiting[i] = False
                     self._wait_t[i] = 0.0
+                    if self._launch_release_s[i] > s and self._launch_target_v[i] > 0.0:
+                        self._launching[i] = True
+                        self._launch_t[i] = 0.0
+                        self._off_t[i] = 0.0
+                        self._hit_t[i] = -1.0
+                        self._prev_s[i] = s
+                        self._prev_coll[i] = coll
+                        self._launch_action[i] = 0.0
+                        self._launch_action[i] = self._compute_launch_action(
+                            i, sp, lateral, heading, speed_ms
+                        )
+                        new_obs[i] = self._build_obs(car, sp, geom, self._launch_action[i])
+                        continue
                     self._begin_episode(i, s, coll, focus=self._start_focus[i])
                     started[i] = True
                 elif self._wait_t[i] > 3.0:
                     self._send_teleport(i)  # CSP missed it; try again
                     self._wait_t[i] = 0.0
                 self._prev_s[i] = s
-                new_obs[i] = self._build_obs(car, sp, geom, self.prev_action[i])
+                new_obs[i] = self._build_obs(car, sp, geom, self._ep_init_action[i] if started[i] else self.prev_action[i])
                 continue
             if self._waiting[i]:
                 self._wait_t[i] += self.dt
@@ -321,12 +439,63 @@ class AcVecEnv:
                     self._begin_episode(i, s, coll)
                     started[i] = True
                 self._prev_s[i] = s
-                new_obs[i] = self._build_obs(car, sp, geom, self.prev_action[i])
+                new_obs[i] = self._build_obs(car, sp, geom, self._ep_init_action[i] if started[i] else self.prev_action[i])
+                continue
+
+            # ---- LAUNCHING: rolling start up to corner entry/apex ----
+            if self._launching[i]:
+                self._launch_t[i] += self.dt
+                wl, wr = self.spline.width_at(sp)
+                half = wr if lateral > 0.0 else wl
+                wheels_on = bin(int(car.wheels_valid_surface) & 0xF).count("1")
+                off_launch = (
+                    wheels_on < self.cfg.min_wheels_on_track
+                    or abs(lateral) > half + self.cfg.off_track_margin_m
+                )
+                self._off_t[i] = self._off_t[i] + self.dt if off_launch else 0.0
+                coll_launch = self._collision(i, coll, cdepth, speed_ms)
+                if (
+                    s < self._prev_s[i] - 0.25 * length
+                    or coll_launch
+                    or self._off_t[i] > self.cfg.crash_grace_s
+                ):
+                    self._launching[i] = False
+                    self._enter_wait(i, s, coll)
+                    new_obs[i] = self._build_obs(car, sp, geom, np.zeros(3, dtype=np.float32))
+                    continue
+
+                la = self._compute_launch_action(i, sp, lateral, heading, speed_ms)
+                self._launch_action[i] = la
+                reached_entry = s >= self._launch_release_s[i]
+                reached_speed_near = (
+                    s >= self._launch_release_s[i] - 10.0
+                    and speed_ms >= self._launch_target_v[i] * 0.95
+                )
+                timed_out = self._launch_t[i] >= self.cfg.launch_max_s
+                if reached_entry or reached_speed_near or timed_out:
+                    self._launching[i] = False
+                    self._begin_episode(
+                        i,
+                        s,
+                        coll,
+                        focus=self._start_focus[i],
+                        rolled=True,
+                        initial_action=la,
+                    )
+                    started[i] = True
+                    new_obs[i] = self._build_obs(car, sp, geom, la)
+                    continue
+
+                self._prev_s[i] = s
+                self._prev_coll[i] = coll
+                new_obs[i] = self._build_obs(car, sp, geom, la)
                 continue
 
             # ---- Teleport detected between samples -------------------------
             if s < self._prev_s[i] - 0.25 * length:
                 finished = self._prev_s[i] >= self.finish_s - 10.0
+                v_tan = self.spline.tangent_speed(car.velocity, sp)
+                max_curv = self.spline.max_curvature_ahead(sp, obs_mod.LOOKAHEAD_M)
                 reward[i], _ = compute_reward(
                     self.cfg.reward,
                     ds=0.0,
@@ -338,11 +507,13 @@ class AcVecEnv:
                     speed_ms=speed_ms,
                     crashed=not finished,
                     finished=finished,
+                    v_tangent=v_tan,
+                    max_curv_ahead=max_curv,
                 )
                 terminated[i] = True
                 info["finished"][i] = finished
                 info["crashed"][i] = not finished
-                self._accumulate(i, reward[i])
+                self._accumulate(i, reward[i], off_track=False)
                 # `s` is already the post-jump position; the stretch that was
                 # actually driven ends at the previous sample.
                 self._record_episode(i, finished, self._prev_s[i])
@@ -359,6 +530,8 @@ class AcVecEnv:
             wheels_on = bin(int(car.wheels_valid_surface) & 0xF).count("1")
             off = (wheels_on < self.cfg.min_wheels_on_track
                    or abs(lateral) > half + self.cfg.off_track_margin_m)
+            if off:
+                off_valid_count += 1
             self._off_t[i] = self._off_t[i] + self.dt if off else 0.0
             collided = self._collision(i, coll, cdepth, speed_ms)
             crashed = collided or self._off_t[i] > self.cfg.crash_grace_s
@@ -372,6 +545,10 @@ class AcVecEnv:
             stuck = self._stuck_t[i] > self.cfg.stuck_seconds
             self._episode_t[i] += self.dt
             timeout = self._episode_t[i] > self.cfg.max_episode_s
+
+            sector_speed = self._step_sectors(i, s)
+            v_tan = self.spline.tangent_speed(car.velocity, sp)
+            max_curv = self.spline.max_curvature_ahead(sp, obs_mod.LOOKAHEAD_M)
 
             reward[i], _ = compute_reward(
                 self.cfg.reward,
@@ -387,13 +564,16 @@ class AcVecEnv:
                 steer_excess=abs(float(requested_steer[i]) - float(actions[i, 0])),
                 front_nd_slip=max(float(car.wheels[0].nd_slip), float(car.wheels[1].nd_slip)),
                 rear_nd_slip=max(float(car.wheels[2].nd_slip), float(car.wheels[3].nd_slip)),
+                v_tangent=v_tan,
+                max_curv_ahead=max_curv,
+                sector_speed_ms=sector_speed,
             )
 
             info["progress_m"][i] = ds
             info["lateral_m"][i] = lateral
             info["speed_ms"][i] = speed_ms
             info["off_track"][i] = off
-            self._accumulate(i, reward[i])
+            self._accumulate(i, reward[i], off_track=off)
 
             if stuck and not (finished or crashed):
                 reward[i] -= self.cfg.reward.crash / self.cfg.reward.scale
@@ -416,12 +596,19 @@ class AcVecEnv:
                 self._prev_coll[i] = coll
 
             new_obs[i] = self._build_obs(
-                car, sp, geom, np.zeros(3, dtype=np.float32) if started[i] else actions[i]
+                car,
+                sp,
+                geom,
+                self._ep_init_action[i] if started[i] else actions[i],
             )
+
+        if n_valid > 0:
+            self._recent_off_steps.append((off_valid_count, n_valid))
 
         self.obs = new_obs
         self.prev_action = actions.copy()
-        self.prev_action[started] = 0.0
+        if started.any():
+            self.prev_action[started] = self._ep_init_action[started]
 
         info["episodes"] = self._episodes.copy()
         info["applied_action"] = actions
@@ -429,7 +616,28 @@ class AcVecEnv:
 
     # -- episode bookkeeping ------------------------------------------------
 
-    def _begin_episode(self, i: int, s: float, coll: int, focus: bool = False) -> None:
+    def _init_sector(self, i: int, s: float) -> None:
+        k = int(
+            np.clip(
+                np.searchsorted(self._sector_edges, s, side="right") - 1,
+                0,
+                self.n_sectors - 1,
+            )
+        )
+        self._sector_idx[i] = k
+        self._sector_seg_s[i] = s
+        self._sector_seg_t[i] = 0.0
+        self._sector_full[i] = abs(s - float(self._sector_edges[k])) < 5.0
+
+    def _begin_episode(
+        self,
+        i: int,
+        s: float,
+        coll: int,
+        focus: bool = False,
+        rolled: bool = False,
+        initial_action: np.ndarray | None = None,
+    ) -> None:
         self._prev_s[i] = s
         self._prev_coll[i] = coll
         self._hit_t[i] = -1.0
@@ -438,37 +646,73 @@ class AcVecEnv:
         self._stuck_t[i] = 0.0
         self._ep_return[i] = 0.0
         self._ep_len[i] = 0
+        self._ep_off_steps[i] = 0
         self._episodes[i] += 1
         self._start_s[i] = s
         self._start_bin[i] = self._bin_of(s)
         self._start_focus[i] = bool(focus)
-        self.prev_action[i] = 0.0
+        self._ep_rolled[i] = bool(rolled)
+        self._init_sector(i, s)
+        if initial_action is None:
+            self._ep_init_action[i] = 0.0
+            self.prev_action[i] = 0.0
+        else:
+            self._ep_init_action[i] = initial_action
+            self.prev_action[i] = initial_action
 
     def _enter_wait(self, i: int, s: float, coll: int) -> None:
         self._waiting[i] = True
         self._wait_t[i] = 0.0
+        self._launching[i] = False
+        self._launch_t[i] = 0.0
+        self._launch_release_s[i] = 0.0
+        self._launch_target_v[i] = 0.0
         self._prev_s[i] = s
         self._prev_coll[i] = coll
         if self._can_teleport and self._tp_delay[i] == 0:
             self._send_teleport(i)
 
     def _send_teleport(self, i: int) -> None:
-        s, focus = self._pick_start_s()
+        s, focus, release_s, target_v = self._pick_start_plan()
         pos, tangent = self.spline.sample_world(s / self.spline.length)
         pos = np.asarray(pos, dtype=np.float64) + np.array([0.0, 0.5, 0.0])
         self._target_s[i] = s
-        # Consumed by `_begin_episode` once the car has settled.
+        # Consumed by `_begin_episode` / launch once the car has settled.
         self._start_focus[i] = focus
+        self._launch_release_s[i] = 0.0 if release_s is None else float(release_s)
+        self._launch_target_v[i] = 0.0 if target_v is None else float(target_v)
         self.backend.teleport(self.cars[i], pos, tangent)
 
-    def _accumulate(self, i: int, r: float) -> None:
+    def _accumulate(self, i: int, r: float, *, off_track: bool = False) -> None:
         self._ep_return[i] += r
         self._ep_len[i] += 1
+        if off_track:
+            self._ep_off_steps[i] += 1
 
     CRASH_BIN_M = 100.0
 
     def _bin_of(self, s_m: float) -> int:
         return int(np.clip(s_m // self.CRASH_BIN_M, 0, self._focus_nbins - 1))
+
+    def _pick_start_plan(self) -> tuple[float, bool, float | None, float | None]:
+        """Return (teleport_s, is_focused, launch_release_s, launch_target_v)."""
+        c = self.cfg
+        lo, hi = self._start_lo_s, self._start_hi_s
+        if c.corner_resets and len(self._corners) > 0 and self._rng.random() < c.corner_share:
+            apex_s = float(self._rng.choice(self._corners))
+            entry_off = float(self._rng.uniform(c.corner_entry_min_m, c.corner_entry_max_m))
+            release_s = float(np.clip(apex_s - entry_off, lo, hi))
+            target_v = float(self._rng.uniform(c.corner_speed_min_ms, c.corner_speed_max_ms))
+            if c.rolling_launch and self._can_teleport:
+                accel_dist = (target_v * target_v) / (
+                    2.0 * max(c.launch_accel_est_ms2, 0.5)
+                ) + 15.0
+                tp_s = max(lo, release_s - accel_dist)
+                return float(tp_s), True, release_s, target_v
+            tp_s = max(lo, release_s - 60.0)
+            return float(tp_s), True, None, None
+        s, focus = self._pick_start_s()
+        return s, focus, None, None
 
     def _pick_start_s(self) -> tuple[float, bool]:
         """Start position (metres along the spline) and whether it is focused."""
@@ -599,14 +843,15 @@ class AcVecEnv:
         for b in range(start_bin, end_bin + 1):
             self.pass_bins[b] = self.pass_bins.get(b, 0) + 1
         # Credit the failure to where it happened -- unless it happened right
-        # off the teleport pad, which says nothing about that corner.
-        if not finished and travelled >= self.cfg.focus_min_dist_m:
+        # off a stationary teleport pad, which says nothing about that corner.
+        if not finished and (self._ep_rolled[i] or travelled >= self.cfg.focus_min_dist_m):
             self._focus_fail[end_bin] += 1.0
 
         entry = {
             "car": self.cars[i],
             "return": float(self._ep_return[i]),
             "length": int(self._ep_len[i]),
+            "off_steps": int(self._ep_off_steps[i]),
             "finished": bool(finished),
             "focus": bool(self._start_focus[i]),
         }
@@ -617,14 +862,21 @@ class AcVecEnv:
     # -- metrics ------------------------------------------------------------
 
     def stats(self) -> dict:
-        active = ~self._waiting
+        active = ~(self._waiting | self._launching)
         done = list(self._completed)
         uni = list(self._completed_uniform)
+        off_sum = sum(o for o, _ in self._recent_off_steps)
+        valid_sum = sum(v for _, v in self._recent_off_steps)
+        sector_splits = [
+            float(np.mean(q)) if q else 0.0 for q in self._sector_splits
+        ]
+        known_splits = [s for s, q in zip(sector_splits, self._sector_splits) if q]
         return {
             "steps": self.steps,
             "transitions": self.total_transitions,
             "episodes": int(self._episodes.sum()),
             "waiting": int(self._waiting.sum()),
+            "launching": int(self._launching.sum()),
             "running": int(active.sum()),
             "finished": sum(1 for e in done if e["finished"]),
             "crashed": sum(1 for e in done if not e["finished"]),
@@ -635,4 +887,7 @@ class AcVecEnv:
             "ep_len_mean": float(np.mean([e["length"] for e in done])) if done else 0.0,
             "ep_return_mean": float(np.mean([e["return"] for e in done])) if done else 0.0,
             "ep_return_last": float(done[-1]["return"]) if done else 0.0,
+            "off_track_rate": float(off_sum / valid_sum) if valid_sum > 0 else 0.0,
+            "sector_splits_s": sector_splits,
+            "sector_time_mean_s": float(np.mean(known_splits)) if known_splits else 0.0,
         }

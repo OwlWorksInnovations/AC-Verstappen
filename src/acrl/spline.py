@@ -39,10 +39,11 @@ class Spline:
     curvature: np.ndarray  # (N,) 1/m, signed
 
     def __post_init__(self) -> None:
-        # Python-list copies for the per-car hot path in project().
+        # Python-list copies for the per-car hot path in project() and env step().
         self._pos_l = self.pos.tolist()
         self._tan_l = self.tangent.tolist()
         self._right_l = self.right_vec.tolist()
+        self._curv_l = self.curvature.tolist()
 
     # -- construction -------------------------------------------------------
 
@@ -244,6 +245,66 @@ class Spline:
     def sample_world(self, spline_pos: float) -> tuple[np.ndarray, np.ndarray]:
         i = self._index(spline_pos)
         return self.pos[i].copy(), self.tangent[i].copy()
+
+    def tangent_speed(self, world_vel, spline_pos: float) -> float:
+        """Signed speed (m/s) along the track tangent at `spline_pos`."""
+        i = self._index(spline_pos)
+        tx, ty, tz = self._tan_l[i]
+        vx, vy, vz = float(world_vel.x), float(world_vel.y), float(world_vel.z)
+        return vx * tx + vy * ty + vz * tz
+
+    def max_curvature_ahead(self, spline_pos: float, distances) -> float:
+        """Maximum |curvature| (1/m) over the lookahead `distances`."""
+        n = len(self._curv_l)
+        inv_len = 1.0 / max(self.length, 1e-6)
+        best = 0.0
+        sp = float(spline_pos)
+        for d in distances:
+            i = int(round((sp + d * inv_len) * n)) % n
+            c = abs(self._curv_l[i])
+            if c > best:
+                best = c
+        return best
+
+    def find_corners(
+        self,
+        *,
+        min_curv: float = 0.012,
+        min_separation_m: float = 80.0,
+        smooth_window: int = 15,
+        lo_m: float = 0.0,
+        hi_m: float | None = None,
+    ) -> np.ndarray:
+        """Return apex distances (m) of sharp corners along the spline."""
+        n = len(self.curvature)
+        if n < 5:
+            return np.empty(0, dtype=np.float64)
+        hi = self.length if hi_m is None else float(hi_m)
+        w = max(1, int(smooth_window))
+        kernel = np.ones(w, dtype=np.float64) / w
+        abs_c = np.convolve(np.abs(self.curvature), kernel, mode="same")
+
+        # Collect local maxima inside [lo_m, hi].
+        candidates: list[tuple[float, float]] = []
+        for idx in range(1, n - 1):
+            s_m = float(self.s[idx])
+            if s_m < lo_m or s_m > hi:
+                continue
+            val = float(abs_c[idx])
+            if val >= abs_c[idx - 1] and val >= abs_c[idx + 1]:
+                candidates.append((val, s_m))
+
+        # Greedy non-maximum suppression by track distance (sharpest corners first).
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        above = [item for item in candidates if item[0] >= min_curv]
+        pool = above if above else candidates
+        chosen: list[float] = []
+        for _val, s_m in pool:
+            if all(abs(s_m - prev) >= min_separation_m for prev in chosen):
+                chosen.append(s_m)
+                if not above and len(chosen) >= 5:
+                    break
+        return np.sort(np.asarray(chosen, dtype=np.float64))
 
     def __len__(self) -> int:
         return len(self.pos)

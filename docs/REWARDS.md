@@ -32,7 +32,12 @@ not need to edit Python to tune the driver.
 ## The per-step formula
 
 ```
-r =  progress * ds
+v_tan_ratio = clamp(max(v_tangent, 0) / tangent_speed_ref, 0, tangent_speed_cap)
+r =  progress * ds * (tangent_base + tangent_weight * v_tan_ratio)   (if ds > 0, else progress * ds)
+   + sector_bonus * clamp((sector_speed_ms - sector_min_speed_ms) / (sector_target_speed_ms - sector_min_speed_ms), 0, 1)
+   - time_penalty
+   - straight_brake * straightness * brake
+   - straight_coast * straightness * max(0, 1 - throttle - brake)
    - lateral * (lateral_m / lateral_scale)^2
    - heading * (heading_rad / heading_scale)^2
    - steer_rate * |steer - prev_steer|
@@ -47,32 +52,45 @@ r =  progress * ds
 r /= scale
 ```
 
+Where `straightness = max(0, 1 - max_curv_ahead / straight_curv_threshold)`.
 `ds` is clipped to `[progress_clip_min, progress_clip_max]` before use. A step
-at 25 m/s is worth about `+0.42` from progress alone, which is why the penalties
-are in the same small range.
+at 25 m/s along the tangent is worth about `+0.42` from progress alone, and
+every per-step and terminal term is scaled into a comparable range so no single
+term dominates Q targets.
 
 ## What each key does
 
 | Key | Default | Increase it to... | Notes |
 |---|---:|---|---|
-| `progress` | `1.0` | reward speed more | 1 metre = this many reward points. Leave at 1.0 unless you deliberately rescale everything. |
+| `progress` | `1.0` | reward speed more | 1 metre = this many reward points at `tangent_speed_ref`. |
 | `progress_clip_min` | `-10.0` | tolerate more reversing/wrap glitches | Negative progress per step is bounded here. |
 | `progress_clip_max` | `60.0` | allow very fast steps to count fully | At 60 Hz this is 3600 m/s, so it is only a safety cap. |
-| `lateral` | `0.02` | keep the car nearer the AI line | Quadratic. 1 m off costs `0.0008`, 5 m costs `0.02`. Raising it fights a real racing line. |
-| `lateral_scale` | `5.0` | make the lateral penalty kick in later | Penalty is `(lateral_m / scale)^2`; smaller scale = stricter. |
-| `heading` | `0.5` | keep the car pointed along the AI line | Quadratic. 0.1 rad off costs `0.02`. |
+| `tangent_base` | `0.25` | reward raw progress even at low tangent speed | Floor multiplier on positive `ds` (helps launch from rest). |
+| `tangent_weight` | `0.75` | reward aligned corner-exit speed over sliding | Multiplies `v_tan_ratio`; `tangent_base + tangent_weight = 1.0` at `tangent_speed_ref`. |
+| `tangent_speed_ref` | `25.0` | shift the 1.0x reference speed higher | Reference tangent velocity in m/s (90 km/h). |
+| `tangent_speed_cap` | `1.8` | allow higher straight-line multipliers | Caps `v_tangent / tangent_speed_ref`. |
+| `time_penalty` | `0.05` | penalise lingering / slow runs harder | Flat per-step living cost. |
+| `straight_brake` | `0.15` | stop braking on straights | Scales with `straightness * brake`; zero when lookahead curvature exceeds threshold. |
+| `straight_coast` | `0.08` | stop coasting on straights | Scales with `straightness * max(0, 1 - throttle - brake)`. |
+| `straight_curv_threshold` | `0.006` | treat wider bends as straights | Lookahead curvature (1/m) where straightness fades to 0. |
+| `sector_bonus` | `3.0` | reward fast sector clears harder | Awarded on crossing sector boundaries (`n_sectors` in `[env]`). |
+| `sector_min_speed_ms` | `10.0` | require higher average speed for any bonus | Below ~36 km/h average sector speed, bonus is 0. |
+| `sector_target_speed_ms` | `25.0` | require faster pace for full bonus | Average sector speed (m/s) for 100% of `sector_bonus`. |
+| `lateral` | `0.10` | keep the car nearer the AI line | Quadratic. 1 m off costs `0.006`, 4 m costs `0.10`. |
+| `lateral_scale` | `4.0` | make the lateral penalty kick in later | Penalty is `(lateral_m / scale)^2`; smaller scale = stricter. |
+| `heading` | `0.15` | keep the car pointed along the AI line | Quadratic. 0.1 rad off costs `0.006`. |
 | `heading_scale` | `0.5` | tolerate more yaw error | Smaller scale = stricter. |
-| `steer_rate` | `0.2` | stop steering sawing | Per unit of applied-steer change between steps. Too high makes the car lazy in chicanes. |
-| `steer_excess` | `0.5` | stop "full lock + rate limiter" weaving | Penalises requested steer the limiter did not apply. |
-| `action_change` | `0.02` | smooth throttle/brake too | Quadratic over all three actions; mostly a comfort/consistency term. |
-| `understeer` | `0.02` | stop ploughing the front | Only applies while the rear still grips. |
+| `steer_rate` | `0.04` | stop steering sawing | Keep light so tight downhill switchbacks don't understeer. |
+| `steer_excess` | `0.15` | stop "full lock + rate limiter" weaving | Penalises requested steer the limiter did not apply. |
+| `action_change` | `0.01` | smooth throttle/brake too | Quadratic over all three actions. |
+| `understeer` | `0.03` | stop ploughing the front | Only applies while the rear still grips. |
 | `understeer_threshold` | `1.2` | penalise only severe understeer | `1.0` = peak grip; lower = earlier intervention. |
 | `understeer_cap` | `2.0` | cap how large one step's penalty can get | Keeps a single bad tyre state from dominating. |
 | `understeer_rear_grip` | `1.0` | allow more rear slip before calling it understeer | Drifts/countersteer stay free while `rear_nd_slip` is below this. |
-| `crash` | `50.0` | avoid crashes harder | Terminal. Lowering it too far teaches "crash and retry". |
-| `off_track` | `3.0` | stop corner cutting / grass | Per step with a wheel off the valid surface. |
-| `reverse` | `2.0` | stop reversing out of trouble | Per step while speed is below -0.5 m/s. |
-| `finish` | `100.0` | prioritise finishing | Terminal bonus. Compare with `crash`: the usual ratio is 2:1. |
+| `crash` | `10.0` | avoid crashes harder | Terminal. Scaled so Q targets don't spike. |
+| `off_track` | `0.5` | stop corner cutting / grass | Per step with a wheel off the valid surface. |
+| `reverse` | `0.5` | stop reversing out of trouble | Per step while speed is below -0.5 m/s. |
+| `finish` | `15.0` | prioritise finishing | Terminal bonus. |
 | `scale` | `1.0` | shrink every reward | Divides the final value. Leave at 1.0; changing it is equivalent to changing the learning rate. |
 
 The `understeer*` keys are not written in the TOML today because they use the

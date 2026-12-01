@@ -351,11 +351,13 @@ class Trainer:
         return scale
 
     def _finish_counts(self, stats: dict) -> tuple[int, int]:
-        """Finished and ended runs, on uniform resets only when focus is on.
+        """Finished and ended runs, on uniform resets only when curriculum is on.
 
-        Focused resets deliberately start before hard corners, so including
+        Focused/corner resets deliberately start before hard corners, so including
         them would mix the curriculum into the policy-quality numbers."""
-        if getattr(self.cfg.env, "focus_resets", False):
+        if getattr(self.cfg.env, "focus_resets", False) or getattr(
+            self.cfg.env, "corner_resets", False
+        ):
             finished = int(stats.get("finished_uniform", 0))
             return finished, finished + int(stats.get("crashed_uniform", 0))
         finished = int(stats.get("finished", 0))
@@ -418,22 +420,32 @@ class Trainer:
             "grad_steps": sac.grad_steps,
             "fps": round(fps, 2),
             "elapsed_s": round(elapsed, 1),
-            "centre_line_scale": round(self._apply_fade(), 3),  # last column: older CSVs lack it
+            "centre_line_scale": round(self._apply_fade(), 3),  # legacy prefix ends here
+            "ep_len_mean": round(stats.get("ep_len_mean", 0.0), 1),
+            "off_track_rate": round(stats.get("off_track_rate", 0.0), 4),
+            "explained_var": round(sac.explained_var, 4),
+            "sector_time_mean_s": round(stats.get("sector_time_mean_s", 0.0), 2),
         }
+        for k, sec_t in enumerate(stats.get("sector_splits_s", [])):
+            row[f"sector_{k}_s"] = round(float(sec_t), 2)
         self._record(row)
         self._write_crash_map()
         self._write_focus(stats)
         focus_note = ""
-        if getattr(self.cfg.env, "focus_resets", False):
+        if getattr(self.cfg.env, "focus_resets", False) or getattr(
+            self.cfg.env, "corner_resets", False
+        ):
             u = stats.get("finished_uniform", 0) + stats.get("crashed_uniform", 0)
             if u:
                 focus_note = f" | uni fin {100 * stats.get('finished_uniform', 0) / u:.0f}%"
+        sec_note = f" | sec {row['sector_time_mean_s']:.1f}s" if row["sector_time_mean_s"] > 0 else ""
         self._log(
             f"steps {self.env_steps} | trans {self.transitions} | "
             f"eps {row['episodes']} (fin {row['finished']} / crash {row['crashed']}) | "
+            f"len {row['ep_len_mean']:.0f} | off {100 * row['off_track_rate']:.1f}% | "
             f"ret {row['ep_return_mean']:.1f} | r {row['reward_mean']:.3f} | "
-            f"alpha {row['alpha']:.3f} | q {row['q_mean']:.1f} | "
-            f"{row['fps']:.1f} steps/s{focus_note}"
+            f"alpha {row['alpha']:.3f} | q {row['q_mean']:.1f} | ev {row['explained_var']:.2f} | "
+            f"{row['fps']:.1f} steps/s{sec_note}{focus_note}"
         )
 
     def _write_crash_map(self) -> None:
@@ -476,7 +488,10 @@ class Trainer:
         `fin_uniform` is the honest progress number while the curriculum is on:
         focused runs start before known-bad corners by design, so their finish
         rate says more about the curriculum than about the policy."""
-        if not getattr(self.cfg.env, "focus_resets", False):
+        if not (
+            getattr(self.cfg.env, "focus_resets", False)
+            or getattr(self.cfg.env, "corner_resets", False)
+        ):
             return
         fu = int(stats.get("finished_uniform", 0))
         cu = int(stats.get("crashed_uniform", 0))

@@ -29,7 +29,7 @@ off_track_margin_m = 0.8
 steer_lock_deg = 450.0
 
 focus_resets = true
-focus_share = 0.65
+focus_share = 0.55
 focus_runup_m = 200.0
 focus_forget = 0.998
 focus_prior = 25.0
@@ -38,6 +38,23 @@ focus_power = 2.0
 focus_max_share = 0.15
 focus_min_dist_m = 50.0
 
+# Static corner-entry curriculum + rolling starts at entry/apex with varied speeds.
+corner_resets = true
+corner_share = 0.35
+corner_curv_threshold = 0.012
+corner_min_sep_m = 80.0
+corner_entry_min_m = 20.0
+corner_entry_max_m = 85.0
+rolling_launch = true
+corner_speed_min_ms = 12.0
+corner_speed_max_ms = 26.0
+launch_max_s = 6.0
+launch_accel_est_ms2 = 3.8
+
+# Track sectors for speed-gated checkpoint bonuses and split-time logging.
+n_sectors = 8
+sector_bonus_min_dist_m = 100.0
+
 [reward]
 # Data-only weights. See docs/REWARDS.md for what each key does, worked
 # examples, and `python -m acrl reward` to preview one step. Change one key at
@@ -45,17 +62,32 @@ focus_min_dist_m = 50.0
 progress = 1.0
 progress_clip_min = -10.0
 progress_clip_max = 60.0
-lateral = 0.02
-lateral_scale = 5.0
-heading = 0.5
+tangent_base = 0.25
+tangent_weight = 0.75
+tangent_speed_ref = 25.0
+tangent_speed_cap = 1.8
+time_penalty = 0.05
+straight_brake = 0.15
+straight_coast = 0.08
+straight_curv_threshold = 0.006
+sector_bonus = 3.0
+sector_min_speed_ms = 10.0
+sector_target_speed_ms = 25.0
+lateral = 0.10
+lateral_scale = 4.0
+heading = 0.15
 heading_scale = 0.5
-steer_rate = 0.2
-steer_excess = 0.5
-action_change = 0.02
-crash = 50.0
-off_track = 3.0
-reverse = 2.0
-finish = 100.0
+steer_rate = 0.04
+steer_excess = 0.15
+action_change = 0.01
+understeer = 0.03
+understeer_threshold = 1.2
+understeer_cap = 2.0
+understeer_rear_grip = 1.0
+crash = 10.0
+off_track = 0.5
+reverse = 0.5
+finish = 15.0
 scale = 1.0
 
 [net]

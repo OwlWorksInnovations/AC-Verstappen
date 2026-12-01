@@ -196,6 +196,8 @@ def cmd_drive(args) -> int:
     if not args.random_start:
         # A proper run: every attempt starts on the start line, at rest.
         cfg.env.random_start_max = 0.0
+        cfg.env.focus_resets = False
+        cfg.env.corner_resets = False
 
     agent = None
     if args.checkpoint:
@@ -487,11 +489,15 @@ def cmd_reward(args) -> int:
         steer_excess=args.steer_excess,
         front_nd_slip=args.front_slip,
         rear_nd_slip=args.rear_slip,
+        v_tangent=args.v_tangent,
+        max_curv_ahead=args.max_curv,
+        sector_speed_ms=args.sector_speed,
     )
     total = sum(values.values()) / cfg.reward.scale
 
     print(
         f"[reward] ds={args.ds:g} m  speed={args.speed:g} m/s  "
+        f"v_tangent={args.v_tangent if args.v_tangent is not None else args.speed:g} m/s  "
         f"lateral={args.lateral:g} m  heading={args.heading:g} rad",
         flush=True,
     )
@@ -501,8 +507,8 @@ def cmd_reward(args) -> int:
         flush=True,
     )
     for name, value in values.items():
-        print(f"  {name:<13} {value:+10.4f}", flush=True)
-    print(f"  {'total':<13} {total:+10.4f}  (/ scale {cfg.reward.scale:g})", flush=True)
+        print(f"  {name:<15} {value:+10.4f}", flush=True)
+    print(f"  {'total':<15} {total:+10.4f}  (/ scale {cfg.reward.scale:g})", flush=True)
     return 0
 
 
@@ -588,6 +594,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="normalised front slip (1.0 = peak grip)")
     s.add_argument("--rear-slip", type=float, default=0.0,
                    help="normalised rear slip (1.0 = peak grip)")
+    s.add_argument("--v-tangent", type=float, default=None,
+                   help="velocity along track tangent, m/s (default: speed * cos(heading))")
+    s.add_argument("--max-curv", type=float, default=0.0,
+                   help="max |curvature| over lookahead, 1/m (0 = straight)")
+    s.add_argument("--sector-speed", type=float, default=None,
+                   help="sector completion average speed, m/s (if crossing a boundary)")
     s.add_argument("--off-track", action="store_true")
     s.add_argument("--crashed", action="store_true")
     s.add_argument("--finished", action="store_true")

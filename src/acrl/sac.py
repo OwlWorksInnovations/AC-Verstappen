@@ -9,7 +9,7 @@ throughput is 39x a single car.
 from __future__ import annotations
 
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import numpy as np
@@ -120,6 +120,7 @@ class SACStats:
     alpha: float = 0.0
     q_mean: float = 0.0
     entropy: float = 0.0
+    explained_var: float = 0.0
     grad_steps: int = 0
 
 
@@ -259,6 +260,15 @@ class SACAgent:
         self._soft_update(self.target1, self.critic1)
         self._soft_update(self.target2, self.critic2)
 
+        with torch.no_grad():
+            y = target.mean(dim=1)
+            y_pred = 0.5 * (q1.detach().mean(dim=1) + q2.detach().mean(dim=1))
+            var_y = torch.var(y, unbiased=False)
+            if float(var_y.item()) > 1e-8:
+                explained_var = float((1.0 - torch.var(y - y_pred, unbiased=False) / var_y).item())
+            else:
+                explained_var = 0.0
+
         self.stats = SACStats(
             critic_loss=float(critic_loss.item()),
             actor_loss=float(actor_loss.item()),
@@ -266,6 +276,7 @@ class SACAgent:
             alpha=float(self.alpha.item()),
             q_mean=float(q_pi.mean().item()),
             entropy=float(-log_prob.mean().item()),
+            explained_var=explained_var,
             grad_steps=self.stats.grad_steps + 1,
         )
         return self.stats
@@ -317,5 +328,6 @@ class SACAgent:
             self.critic_opt.load_state_dict(payload["critic_opt"])
             self.alpha_opt.load_state_dict(payload["alpha_opt"])
         if "stats" in payload:
-            self.stats = SACStats(**payload["stats"])
+            known = {f.name for f in fields(SACStats)}
+            self.stats = SACStats(**{k: v for k, v in payload["stats"].items() if k in known})
         return payload

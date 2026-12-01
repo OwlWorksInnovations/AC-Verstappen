@@ -76,7 +76,57 @@ def test_reward_crash_penalty() -> None:
         prev_action=np.zeros(3), off_track=False, speed_ms=10.0,
         crashed=True, finished=False,
     )
-    assert r_crash < r_ok - 40.0
+    assert r_crash == pytest.approx(r_ok - cfg.crash / cfg.scale)
+
+
+def test_reward_tangent_straight_and_sector_terms() -> None:
+    cfg = RewardConfig(scale=1.0)
+    # Same raw speed and ds, but aligned tangent speed beats sliding sideways.
+    r_aligned, _ = compute(
+        cfg, ds=0.4, lateral=0.0, heading=0.0,
+        action=np.array([0.0, 1.0, 0.0]), prev_action=np.array([0.0, 1.0, 0.0]),
+        off_track=False, speed_ms=25.0, crashed=False, finished=False,
+        v_tangent=25.0, max_curv_ahead=0.0,
+    )
+    r_sideways, _ = compute(
+        cfg, ds=0.4, lateral=0.0, heading=0.0,
+        action=np.array([0.0, 1.0, 0.0]), prev_action=np.array([0.0, 1.0, 0.0]),
+        off_track=False, speed_ms=25.0, crashed=False, finished=False,
+        v_tangent=5.0, max_curv_ahead=0.0,
+    )
+    assert r_aligned > r_sideways
+
+    # Braking or coasting on a straight costs more than full throttle.
+    r_brake_str = terms(
+        cfg, ds=0.4, lateral=0.0, heading=0.0,
+        action=np.array([0.0, 0.0, 0.8]), prev_action=np.array([0.0, 0.0, 0.8]),
+        off_track=False, speed_ms=25.0, crashed=False, finished=False,
+        v_tangent=25.0, max_curv_ahead=0.0,
+    )
+    r_brake_corner = terms(
+        cfg, ds=0.4, lateral=0.0, heading=0.0,
+        action=np.array([0.0, 0.0, 0.8]), prev_action=np.array([0.0, 0.0, 0.8]),
+        off_track=False, speed_ms=25.0, crashed=False, finished=False,
+        v_tangent=25.0, max_curv_ahead=0.03,
+    )
+    assert r_brake_str["straight_brake"] < 0.0
+    assert r_brake_corner["straight_brake"] == 0.0
+    assert r_brake_str["time_penalty"] == pytest.approx(-cfg.time_penalty)
+
+    # Speed-gated sector bonus increases with sector speed.
+    t_slow = terms(
+        cfg, ds=0.2, lateral=0.0, heading=0.0,
+        action=np.array([0.0, 1.0, 0.0]), prev_action=np.array([0.0, 1.0, 0.0]),
+        off_track=False, speed_ms=11.0, crashed=False, finished=False,
+        sector_speed_ms=11.0,
+    )
+    t_fast = terms(
+        cfg, ds=0.4, lateral=0.0, heading=0.0,
+        action=np.array([0.0, 1.0, 0.0]), prev_action=np.array([0.0, 1.0, 0.0]),
+        off_track=False, speed_ms=24.0, crashed=False, finished=False,
+        sector_speed_ms=24.0,
+    )
+    assert 0.0 < t_slow["sector_bonus"] < t_fast["sector_bonus"] <= cfg.sector_bonus
 
 
 def test_reward_terms_match_compute() -> None:
@@ -362,3 +412,100 @@ def test_resolve_device_guards_cuda(monkeypatch) -> None:
     assert resolve_device("auto") == torch.device("cpu")
     with pytest.raises(RuntimeError, match="CUDA was requested"):
         resolve_device("cuda")
+
+
+def test_configs_load_cleanly() -> None:
+    """Both shipped configs must parse cleanly against the current dataclasses."""
+    from pathlib import Path
+    from acrl.config import load
+
+    root = Path(__file__).resolve().parents[1]
+    for name in ("configs/akina_downhill.toml", "configs/akina_downhill_cuda.toml"):
+        cfg = load(root / name)
+        assert cfg.env.corner_resets is True
+        assert cfg.env.n_sectors >= 1
+        assert cfg.reward.time_penalty > 0.0
+        assert cfg.reward.sector_bonus > 0.0
+
+
+def test_corner_curriculum_rolling_launch_and_sectors() -> None:
+    """Corner starts launch cars up to entry speed and record sector splits."""
+    sp = Spline.synthetic(length=3000.0, n=3000)
+
+    class TeleportMockAC(MockAC):
+        def teleport(self, car: int, pos, direction) -> None:
+            pos_arr = np.asarray(pos, dtype=np.float64)
+            dists = np.linalg.norm(self.spline.pos[:, [0, 2]] - pos_arr[[0, 2]], axis=1)
+            idx = int(np.argmin(dists))
+            m = self._model[car]
+            m.s = float(self.spline.s[idx])
+            m.v = 0.0
+            m.lat = 0.0
+            m.heading = 0.0
+            m.yaw_rate = 0.0
+            m.acc_long = 0.0
+            m.stopped_t = 0.0
+            self._write_state(car, 0.0)
+
+    cars = [0, 1]
+    mock = TeleportMockAC(cars, sp, seed=0, verbose=False)
+    try:
+        cfg = EnvConfig(
+            control_hz=20.0,
+            corner_resets=True,
+            corner_share=1.0,
+            rolling_launch=True,
+            teleport_settle_s=0.1,
+            corner_speed_min_ms=12.0,
+            corner_speed_max_ms=16.0,
+            launch_max_s=5.0,
+            n_sectors=6,
+            sector_bonus_min_dist_m=50.0,
+        )
+        env = AcVecEnv(mock, sp, cfg, cars)
+        assert len(env._corners) > 0
+        env.reset()
+
+        saw_launching = False
+        saw_running = False
+        for _ in range(300):
+            res = env.step(np.tile([0.0, 0.8, 0.0], (len(cars), 1)).astype(np.float32))
+            if env._launching.any():
+                saw_launching = True
+                assert not res.valid[env._launching].any()
+            if res.valid.any():
+                saw_running = True
+                if env.stats()["episodes"] > 0 and all(len(q) > 0 for q in env._sector_splits[:1]):
+                    pass
+        assert saw_launching
+        assert saw_running
+        st = env.stats()
+        assert st["episodes"] >= 2
+        assert 0.0 <= st["off_track_rate"] <= 1.0
+        assert len(st["sector_splits_s"]) == 6
+    finally:
+        mock.close()
+
+
+def test_sac_explained_variance_and_legacy_stats_load(tmp_path) -> None:
+    rng = np.random.default_rng(1)
+    buf = ReplayBuffer(256, obs.OBS_DIM, 3)
+    buf.add(
+        rng.normal(size=(64, obs.OBS_DIM)).astype(np.float32),
+        rng.uniform(-1, 1, size=(64, 3)).astype(np.float32),
+        rng.normal(size=64).astype(np.float32),
+        rng.normal(size=(64, obs.OBS_DIM)).astype(np.float32),
+        np.ones(64, dtype=np.float32),
+    )
+    agent = SACAgent(obs.OBS_DIM, 3, SACConfig(batch_size=32), NetConfig(hidden=[32, 32]), device="cpu")
+    stats = agent.update(buf.sample(32, rng))
+    assert np.isfinite(stats.explained_var)
+
+    import torch
+    ckpt = tmp_path / "legacy.pt"
+    agent.save(ckpt)
+    payload = torch.load(ckpt, map_location="cpu", weights_only=False)
+    payload["stats"].pop("explained_var", None)
+    torch.save(payload, ckpt)
+    agent.load(ckpt)
+    assert agent.stats.explained_var == 0.0
