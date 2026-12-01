@@ -36,7 +36,22 @@ def main() -> int:
     ac_root, car_id, compound = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     src = ac_root / "content" / "cars" / car_id
     dst = ac_root / "content" / "cars" / f"{car_id}_acrl"
-    files = unpack(src / "data.acd", car_id)
+    if (src / "data.acd").exists():
+        files = unpack(src / "data.acd", car_id)
+    elif (src / "data").exists():
+        # Unpacked/mod cars ship a data/ directory instead of data.acd.
+        data_dir = src / "data"
+        files = {
+            p.relative_to(data_dir).as_posix(): p.read_bytes()
+            for p in data_dir.rglob("*")
+            if p.is_file()
+        }
+    else:
+        print(f"{car_id}: no data.acd or data/ directory", file=sys.stderr)
+        return 1
+    if "tyres.ini" not in files:
+        print(f"{car_id}: no tyres.ini in the car data", file=sys.stderr)
+        return 1
     tyres = files["tyres.ini"].decode("latin-1")
 
     # Map compound index -> name from [FRONT], [FRONT_1], ...

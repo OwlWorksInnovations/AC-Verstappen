@@ -82,7 +82,8 @@ Documents/Assetto Corsa/cfg/extension/state/lua/ac_apps/AiLoop/<track id>.state.
 
 1. `ac.loadCarState(data, nil, 0, 5, carIndex)` returns `false` when the mode
    does not allow it. `loop` mode falls back to `reset` automatically, but the
-   return value should be confirmed with 39 AI cars in Practice.
+   return value should be confirmed with the session's AI cars (199 with the
+   200-pit setup) in Practice.
 2. `physics.setAICarPosition()` must also move the AI's internal spline
    progress. If a car drives backwards after a teleport, AC kept its old spline
    index and `physics.setAISpline(carIndex, nil)` needs to be called too.

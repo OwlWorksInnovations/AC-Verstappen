@@ -3,15 +3,18 @@
 -- this mode makes the session deterministic and shows what's missing.
 
 local sim = ac.getSim()
-local expectedTrack = 'pk_akina'
-local expectedLayout = 'akina_downhill'
 
 local settings = ac.INIConfig.scriptSettings():mapSection('SETTINGS', {
+  TRACK = 'pk_akina',
+  LAYOUT = 'akina_downhill',
   AI_GRIP = 1.0,
   DISABLE_COLLISIONS = 1,
   TIME_SCALE = 1.0,
   RUN_TRAINER = 1,
 })
+
+local expectedTrack = settings.TRACK
+local expectedLayout = settings.LAYOUT
 
 local state = {
   okTrack = false,
@@ -99,7 +102,7 @@ function script.update(dt)
 end
 
 function script.windowMain()
-  ui.text('ACRL Akina Training')
+  ui.text('ACRL Training')
   ui.separator()
   ui.text(string.format('Track: %s / %s  %s', ac.getTrackID() or '?', ac.getTrackLayout() or '-', state.okTrack and 'OK' or 'WRONG'))
   ui.text(string.format('Cars: %d  AI: %d  Grip applied: %d', state.cars, state.aiCars, state.gripApplied))
@@ -118,7 +121,7 @@ function script.windowMain()
   for _, l in ipairs(state.messages) do ui.textWrapped(l) end
   ui.popFont()
   if not state.okTrack then
-    ui.textColored('Select pk_akina / akina_downhill.', rgbm(1,0.4,0.4,1))
+    ui.textColored(string.format('Select %s / %s.', expectedTrack, expectedLayout), rgbm(1,0.4,0.4,1))
   end
   if not state.customAi then
     ui.textColored('Custom AI not allowed. Enable CSP [CUSTOM_AI] and track permissions.', rgbm(1,0.4,0.4,1))

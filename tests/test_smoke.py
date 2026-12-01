@@ -12,7 +12,7 @@ import pytest
 from acrl import obs, protocol as p
 from acrl.env import AcVecEnv, EnvConfig
 from acrl.mock import MockAC
-from acrl.reward import RewardConfig, compute
+from acrl.reward import RewardConfig, compute, terms
 from acrl.sac import ReplayBuffer, SACAgent
 from acrl.spline import Spline
 from acrl.config import NetConfig, SACConfig
@@ -77,6 +77,26 @@ def test_reward_crash_penalty() -> None:
         crashed=True, finished=False,
     )
     assert r_crash < r_ok - 40.0
+
+
+def test_reward_terms_match_compute() -> None:
+    cfg = RewardConfig()
+    kwargs = dict(
+        ds=0.42,
+        lateral=1.0,
+        heading=0.1,
+        action=np.array([0.2, 0.8, 0.0]),
+        prev_action=np.array([0.1, 0.7, 0.0]),
+        off_track=False,
+        speed_ms=25.0,
+        crashed=False,
+        finished=False,
+        steer_excess=0.05,
+        front_nd_slip=1.3,
+        rear_nd_slip=0.5,
+    )
+    value, _ = compute(cfg, **kwargs)
+    assert sum(terms(cfg, **kwargs).values()) == pytest.approx(value)
 
 
 def test_mock_env_runs() -> None:

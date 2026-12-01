@@ -1,7 +1,7 @@
 param(
   [switch]$NoAC,          # AC is already running in a session: just attach the trainer
   [switch]$NoTrain,       # only launch AC
-  [int]$AiCars = 0,       # 0 = settings.ini AI_CARS (default 39), clamped to pit boxes - 1
+  [int]$AiCars = 0,       # 0 = settings.ini AI_CARS (default 199), clamped to pit boxes - 1
   [string]$Config = 'configs/akina_downhill.toml',
   [string]$Car = ''
 )
@@ -42,10 +42,16 @@ if (Test-Path $settingsPath) {
 }
 if (-not $Car) { $Car = $settings['CAR_ID'] }
 if (-not $Car) { $Car = 'ks_toyota_ae86' }
-if ($AiCars -le 0) { $AiCars = [int]($(if ($settings['AI_CARS']) { $settings['AI_CARS'] } else { 39 })) }
+if ($settings['TRACK']) { $track = $settings['TRACK'] }
+if ($settings['LAYOUT']) { $layout = $settings['LAYOUT'] }
+if ($settings['AC_PATH']) {
+  if (Test-Path $settings['AC_PATH']) { $ac = $settings['AC_PATH'] }
+  else { Write-Warning "AC_PATH '$($settings['AC_PATH'])' not found; using $ac" }
+}
+if ($AiCars -le 0) { $AiCars = [int]($(if ($settings['AI_CARS']) { $settings['AI_CARS'] } else { 199 })) }
 
 # --- training graphics preset -----------------------------------------------
-# AC rendering 40 cars at full detail competes with the learner for CPU. While
+# AC rendering 200 cars at full detail competes with the learner for CPU. While
 # training runs, swap in a minimal preset (small window, 30 fps cap, no
 # shadows/post/CSP effects). Your files are backed up as *.acrl-user and put
 # back by a watcher as soon as acs.exe exits.

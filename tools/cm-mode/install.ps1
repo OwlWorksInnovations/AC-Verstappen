@@ -7,6 +7,20 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $ac = 'C:\Program Files (x86)\Steam\steamapps\common\assettocorsa'
 $cmPreset = Join-Path $env:LOCALAPPDATA 'AcTools Content Manager\Presets\Quick Drive'
 $modeSrc = Join-Path $PSScriptRoot 'acrl-akina'
+
+# The setup script writes the chosen install/track/layout/car to settings.ini.
+$settingsText = Get-Content (Join-Path $modeSrc 'settings.ini') -Raw
+$setting = {
+  param($key, $default)
+  if ($settingsText -match "(?m)^\s*$key\s*=\s*(.+?)\s*$") { return $Matches[1].Trim() }
+  return $default
+}
+$acOverride = & $setting 'AC_PATH' ''
+if ($acOverride -and (Test-Path $acOverride)) { $ac = $acOverride }
+$track = & $setting 'TRACK' 'pk_akina'
+$layout = & $setting 'LAYOUT' 'akina_downhill'
+$car = & $setting 'CAR_ID' 'ks_toyota_ae86'
+
 $modeDst = Join-Path $ac 'extension\lua\new-modes\acrl-akina'
 $aiSrc = Join-Path $root 'tools\lua\AiLoop'
 $aiDst = Join-Path $ac 'apps\lua\AiLoop'
@@ -34,15 +48,12 @@ if (Test-Path $aiDst) { Remove-Item -Recurse -Force $aiDst; Write-Host "removed 
 
 # Quick Drive preset for double-click launcher
 Ensure-Dir $cmPreset
-$car = 'ks_toyota_ae86'
-$cfg = Get-Content (Join-Path $modeSrc 'settings.ini') -Raw
-if ($cfg -match '(?m)^CAR_ID=(.+)$') { $car = $Matches[1].Trim() }
 
 $preset = @"
 [SETTINGS]
 MODE=PRACTICE
-TRACK=pk_akina
-CONFIG_TRACK=akina_downhill
+TRACK=$track
+CONFIG_TRACK=$layout
 CARS=$car
 AI_LEVEL=95
 DRIVABLE=1

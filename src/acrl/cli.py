@@ -19,6 +19,12 @@ Typical flow:
 
     # 5. Watch a checkpoint drive.
     python -m acrl drive --checkpoint runs/sac/final.pt --cars 1
+
+    # 6. Measure learner/inference throughput on this machine.
+    python -m acrl bench
+
+    # 7. Inspect/adjust reward weights without starting a session.
+    python -m acrl reward --config configs/akina_downhill.toml --ds 0.42
 """
 
 from __future__ import annotations
@@ -322,6 +328,117 @@ def cmd_bc(args) -> int:
     return 0
 
 
+def cmd_bench(args) -> int:
+    """Measure learner and inference throughput on this machine."""
+    import platform
+    import time
+
+    import torch
+
+    cfg = _cfg(args)
+    print(
+        f"[bench] python {platform.python_version()} | torch {torch.__version__} "
+        f"| cuda build {torch.version.cuda or 'none'} | {platform.platform()}",
+        flush=True,
+    )
+    if torch.cuda.is_available():
+        for i in range(torch.cuda.device_count()):
+            p = torch.cuda.get_device_properties(i)
+            print(
+                f"[bench] cuda:{i} {p.name} | {p.total_memory / 2**30:.1f} GiB "
+                f"| sm_{p.major}{p.minor}",
+                flush=True,
+            )
+    else:
+        print("[bench] torch.cuda.is_available() is False", flush=True)
+
+    requested = args.device or cfg.train.device
+    try:
+        device = resolve_device(requested)
+    except RuntimeError as e:
+        print(f"[bench] {e}", flush=True)
+        return 2
+    print(f"[bench] device {device}", flush=True)
+
+    batch_size = args.batch_size or cfg.sac.batch_size
+    obs_dim, action_dim = obs_mod.OBS_DIM, 3
+    agent = SACAgent(
+        obs_dim, action_dim, cfg.sac, cfg.net, device=device, seed=cfg.train.seed
+    )
+
+    rng = np.random.default_rng(cfg.train.seed)
+    batch = {
+        "obs": torch.from_numpy(rng.standard_normal((batch_size, obs_dim)).astype(np.float32)),
+        "action": torch.from_numpy(rng.uniform(-1, 1, (batch_size, action_dim)).astype(np.float32)),
+        "reward": torch.from_numpy(rng.standard_normal((batch_size, 1)).astype(np.float32)),
+        "next_obs": torch.from_numpy(rng.standard_normal((batch_size, obs_dim)).astype(np.float32)),
+        "bootstrap": torch.ones((batch_size, 1), dtype=torch.float32),
+    }
+
+    def sync() -> None:
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+    for _ in range(max(1, args.warmup)):
+        agent.update(batch)
+    sync()
+    t0 = time.perf_counter()
+    for _ in range(max(1, args.iters)):
+        agent.update(batch)
+    sync()
+    elapsed = time.perf_counter() - t0
+    ups = max(1, args.iters) / max(elapsed, 1e-9)
+
+    hz = float(cfg.session.control_hz)
+    ratio = float(cfg.train.updates_per_step)
+    needed = hz * ratio
+    print(
+        f"[bench] learner: {ups:7.1f} updates/s at batch {batch_size} "
+        f"({1000.0 / ups:.2f} ms/update)",
+        flush=True,
+    )
+    if needed > 0:
+        print(
+            f"[bench] headroom: {ups / needed:.1f}x over the {needed:.1f} updates/s "
+            f"needed for {hz:.0f} Hz x updates_per_step {ratio:g}",
+            flush=True,
+        )
+
+    cars = args.cars or len(cfg.session.cars)
+    obs_np = rng.standard_normal((cars, obs_dim), dtype=np.float32)
+    for _ in range(5):
+        agent.act_batch(obs_np)
+    sync()
+    t0 = time.perf_counter()
+    for _ in range(50):
+        agent.act_batch(obs_np)
+    sync()
+    infer_s = (time.perf_counter() - t0) / 50.0
+    print(
+        f"[bench] inference: {1.0 / max(infer_s, 1e-9):7.1f} steps/s for {cars} cars "
+        f"({1000.0 * infer_s:.2f} ms/step; the game needs {hz:.0f})",
+        flush=True,
+    )
+
+    per_transition = (2 * obs_dim + action_dim + 2) * 4
+    print(
+        f"[bench] replay buffer: {cfg.sac.buffer_size:,} transitions "
+        f"~{cfg.sac.buffer_size * per_transition / 2**20:.0f} MiB system RAM",
+        flush=True,
+    )
+    if device.type == "cuda":
+        print(
+            f"[bench] peak VRAM: {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB",
+            flush=True,
+        )
+    print(
+        "[bench] note: AC physics and the env loop are CPU bound; this only "
+        "measures the learner. Check the 'fps' column in metrics.csv for N cars.",
+        flush=True,
+    )
+    return 0
+
+
 def cmd_record_info(args) -> int:
     from . import recorder
 
@@ -339,6 +456,53 @@ def cmd_record_info(args) -> int:
     print(f"obs_dim {data.obs.shape[1]}")
     print(f"action mean {data.action.mean(axis=0)} std {data.action.std(axis=0)}")
     print(f"kept {data.weight.sum():.0f} / {len(data.weight)}")
+    return 0
+
+
+def cmd_reward(args) -> int:
+    """Print the signed contribution of every reward term for one step."""
+    from .reward import terms
+
+    cfg = _cfg(args)
+    prev = np.array(
+        [
+            args.steer if args.prev_steer is None else args.prev_steer,
+            args.throttle if args.prev_throttle is None else args.prev_throttle,
+            args.brake if args.prev_brake is None else args.prev_brake,
+        ],
+        dtype=np.float64,
+    )
+    action = np.array([args.steer, args.throttle, args.brake], dtype=np.float64)
+    values = terms(
+        cfg.reward,
+        ds=args.ds,
+        lateral=args.lateral,
+        heading=args.heading,
+        action=action,
+        prev_action=prev,
+        off_track=args.off_track,
+        speed_ms=args.speed,
+        crashed=args.crashed,
+        finished=args.finished,
+        steer_excess=args.steer_excess,
+        front_nd_slip=args.front_slip,
+        rear_nd_slip=args.rear_slip,
+    )
+    total = sum(values.values()) / cfg.reward.scale
+
+    print(
+        f"[reward] ds={args.ds:g} m  speed={args.speed:g} m/s  "
+        f"lateral={args.lateral:g} m  heading={args.heading:g} rad",
+        flush=True,
+    )
+    print(
+        f"[reward] action steer={action[0]:g} throttle={action[1]:g} "
+        f"brake={action[2]:g}  prev={prev.tolist()}",
+        flush=True,
+    )
+    for name, value in values.items():
+        print(f"  {name:<13} {value:+10.4f}", flush=True)
+    print(f"  {'total':<13} {total:+10.4f}  (/ scale {cfg.reward.scale:g})", flush=True)
     return 0
 
 
@@ -394,6 +558,40 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--device", default=None, help="torch device override, e.g. cpu/cuda; default: config")
     s.add_argument("--synthetic-spline", action="store_true")
     s.set_defaults(func=cmd_bc)
+
+    s = sub.add_parser("bench", help="measure learner/inference throughput (CPU or CUDA)")
+    _add_common(s)
+    s.add_argument("--device", default=None, help="torch device override, e.g. cpu/cuda; default: config")
+    s.add_argument("--batch-size", type=int, default=None, help="gradient batch size; default: config")
+    s.add_argument("--iters", type=int, default=100)
+    s.add_argument("--warmup", type=int, default=10)
+    s.add_argument("--cars", type=int, default=None,
+                   help="inference batch size; default: cars in the config")
+    s.set_defaults(func=cmd_bench)
+
+    s = sub.add_parser("reward", help="show each reward term for one hypothetical step")
+    _add_common(s)
+    s.add_argument("--ds", type=float, default=0.42,
+                   help="metres of forward progress this step (25 m/s at 60 Hz ~ 0.42)")
+    s.add_argument("--speed", type=float, default=10.0, help="longitudinal speed, m/s")
+    s.add_argument("--lateral", type=float, default=0.0, help="metres from the AI line")
+    s.add_argument("--heading", type=float, default=0.0, help="radians from the AI-line tangent")
+    s.add_argument("--steer", type=float, default=0.0, help="-1..1")
+    s.add_argument("--throttle", type=float, default=1.0, help="0..1")
+    s.add_argument("--brake", type=float, default=0.0, help="0..1")
+    s.add_argument("--prev-steer", type=float, default=None)
+    s.add_argument("--prev-throttle", type=float, default=None)
+    s.add_argument("--prev-brake", type=float, default=None)
+    s.add_argument("--steer-excess", type=float, default=0.0,
+                   help="|requested - applied| steer")
+    s.add_argument("--front-slip", type=float, default=0.0,
+                   help="normalised front slip (1.0 = peak grip)")
+    s.add_argument("--rear-slip", type=float, default=0.0,
+                   help="normalised rear slip (1.0 = peak grip)")
+    s.add_argument("--off-track", action="store_true")
+    s.add_argument("--crashed", action="store_true")
+    s.add_argument("--finished", action="store_true")
+    s.set_defaults(func=cmd_reward)
 
     s = sub.add_parser("record-info", help="summarise recorder CSVs")
     _add_common(s)

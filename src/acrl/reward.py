@@ -69,6 +69,52 @@ class RewardInfo:
     off_track: bool = False
 
 
+def terms(
+    cfg: RewardConfig,
+    *,
+    ds: float,
+    lateral: float,
+    heading: float,
+    action: np.ndarray,
+    prev_action: np.ndarray,
+    off_track: bool,
+    speed_ms: float,
+    crashed: bool,
+    finished: bool,
+    steer_excess: float = 0.0,
+    front_nd_slip: float = 0.0,
+    rear_nd_slip: float = 0.0,
+) -> dict[str, float]:
+    """Signed contribution of each reward term for one control step.
+
+    Sum the values and divide by ``cfg.scale`` to get the scalar reward. This
+    is also what ``python -m acrl reward`` prints, so a config change can be
+    checked without starting a session.
+    """
+    ds = min(max(float(ds), cfg.progress_clip_min), cfg.progress_clip_max)
+    out = {
+        "progress": cfg.progress * ds,
+        "lateral": -(cfg.lateral * (lateral / cfg.lateral_scale) ** 2),
+        "heading": -(cfg.heading * (heading / cfg.heading_scale) ** 2),
+        "steer_rate": -(cfg.steer_rate * abs(float(action[0]) - float(prev_action[0]))),
+        "steer_excess": -(cfg.steer_excess * steer_excess),
+        "understeer": 0.0,
+        "off_track": -(cfg.off_track if off_track else 0.0),
+        "reverse": -(cfg.reverse if speed_ms < -0.5 else 0.0),
+        "crash": -(cfg.crash if crashed else 0.0),
+        "finish": cfg.finish if finished else 0.0,
+    }
+
+    d0, d1, d2 = (float(a) - float(b) for a, b in zip(action, prev_action))
+    out["action_change"] = -(cfg.action_change * (d0 * d0 + d1 * d1 + d2 * d2))
+
+    if rear_nd_slip < cfg.understeer_rear_grip:
+        over = front_nd_slip - cfg.understeer_threshold
+        if over > 0.0:
+            out["understeer"] = -(cfg.understeer * min(over, cfg.understeer_cap))
+    return out
+
+
 def compute(
     cfg: RewardConfig,
     *,
@@ -90,42 +136,27 @@ def compute(
     `ds` is centreline progress in metres over the step (already wrap-corrected
     by the env). Positive is forward.
     """
-    ds = min(max(float(ds), cfg.progress_clip_min), cfg.progress_clip_max)
-    r = cfg.progress * ds
-
-    r -= cfg.lateral * (lateral / cfg.lateral_scale) ** 2
-    r -= cfg.heading * (heading / cfg.heading_scale) ** 2
-
-    d_steer = abs(float(action[0]) - float(prev_action[0]))
-    r -= cfg.steer_rate * d_steer
-
-    r -= cfg.steer_excess * steer_excess
-
-    d0, d1, d2 = (float(a) - float(b) for a, b in zip(action, prev_action))
-    r -= cfg.action_change * (d0 * d0 + d1 * d1 + d2 * d2)
-
-    if rear_nd_slip < cfg.understeer_rear_grip:
-        over = front_nd_slip - cfg.understeer_threshold
-        if over > 0.0:
-            r -= cfg.understeer * min(over, cfg.understeer_cap)
-
-    if off_track:
-        r -= cfg.off_track
-
-    if speed_ms < -0.5:
-        r -= cfg.reverse
-
-    if crashed:
-        r -= cfg.crash
-    if finished:
-        r += cfg.finish
-
+    values = terms(
+        cfg,
+        ds=ds,
+        lateral=lateral,
+        heading=heading,
+        action=action,
+        prev_action=prev_action,
+        off_track=off_track,
+        speed_ms=speed_ms,
+        crashed=crashed,
+        finished=finished,
+        steer_excess=steer_excess,
+        front_nd_slip=front_nd_slip,
+        rear_nd_slip=rear_nd_slip,
+    )
     info = RewardInfo(
-        progress_m=ds,
+        progress_m=min(max(float(ds), cfg.progress_clip_min), cfg.progress_clip_max),
         lateral_m=lateral,
         heading_rad=heading,
         crashed=crashed,
         finished=finished,
         off_track=off_track,
     )
-    return r / cfg.scale, info
+    return sum(values.values()) / cfg.scale, info

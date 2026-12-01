@@ -56,7 +56,7 @@ that car, and a teleport must zero the car's velocity.
 
 | Need | Today |
 |---|---|
-| Spawn N identical cars on one track, offline | race.ini Track Day, N ≤ pit boxes (80 with the extra pits) |
+| Spawn N identical cars on one track, offline | race.ini Track Day, N ≤ pit boxes (200 with the extra pits) |
 | Disable car-to-car collisions | `SimState.disable_collisions` |
 | Force tyre compound / setup for every car | training car copy with one compound |
 | Pause / time scale | `SimState.pause`, `time_scale` (not used yet) |
@@ -77,7 +77,7 @@ that car, and a teleport must zero the car's velocity.
 - Tick: the trainer runs at 60 Hz and the game physics at 333 Hz; the trainer
   reads the latest state, writes controls, sleeps until the next tick.
 - All cars must be readable and writable within one tick (~2.7 ms of Python
-  work today for 79 cars).
+  work today for 199 cars).
 
 ## 6. Would make training much faster (not available today)
 
