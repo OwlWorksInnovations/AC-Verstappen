@@ -166,7 +166,8 @@ def cmd_mock(args) -> int:
     spline = _spline(cfg)
     mock = MockAC(cfg.session.cars, spline, seed=cfg.train.seed, verbose=args.verbose)
     env = AcVecEnv(mock, spline, cfg.env, cfg.session.cars)
-    agent = SACAgent(obs_mod.OBS_DIM, 3, cfg.sac, cfg.net, device=args.device, seed=cfg.train.seed)
+    device = args.device or cfg.train.device
+    agent = SACAgent(obs_mod.OBS_DIM, 3, cfg.sac, cfg.net, device=device, seed=cfg.train.seed)
 
     from .trainer import Trainer
 
@@ -192,7 +193,8 @@ def cmd_drive(args) -> int:
 
     agent = None
     if args.checkpoint:
-        agent = SACAgent(obs_mod.OBS_DIM, 3, cfg.sac, cfg.net, device=args.device)
+        device = args.device or cfg.train.device
+        agent = SACAgent(obs_mod.OBS_DIM, 3, cfg.sac, cfg.net, device=device)
         payload = agent.load(args.checkpoint)
         print(f"[acrl] loaded {args.checkpoint} ({payload.get('stage', '?')})", flush=True)
 
@@ -259,7 +261,8 @@ def cmd_train(args) -> int:
         cfg.train.run_dir = args.run_dir
 
     spline = _spline(cfg)
-    agent = SACAgent(obs_mod.OBS_DIM, 3, cfg.sac, cfg.net, device=args.device, seed=cfg.train.seed)
+    device = args.device or cfg.train.device
+    agent = SACAgent(obs_mod.OBS_DIM, 3, cfg.sac, cfg.net, device=device, seed=cfg.train.seed)
     if args.bc:
         payload = agent.load(args.bc)
         print(f"[acrl] warm start from {args.bc} ({payload.get('stage', '?')})", flush=True)
@@ -358,7 +361,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--cars", type=int, default=8)
     s.add_argument("--steps", type=int, default=20_000)
     s.add_argument("--hz", type=float, default=60.0)
-    s.add_argument("--device", default="cpu")
+    s.add_argument("--device", default=None, help="torch device override, e.g. cpu/cuda; default: config")
     s.add_argument("--print-every", type=int, default=2000)
     s.set_defaults(func=cmd_mock)
 
@@ -367,7 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--checkpoint", default=None)
     s.add_argument("--cars-list", nargs="*", type=int, default=None)
     s.add_argument("--steps", type=int, default=0, help="0 = run until Ctrl-C")
-    s.add_argument("--device", default="cpu")
+    s.add_argument("--device", default=None, help="torch device override, e.g. cpu/cuda; default: config")
     s.add_argument("--stochastic", action="store_true")
     s.add_argument("--random-start", action="store_true",
                    help="start each attempt at a random point (like training) instead of the start line")
@@ -379,7 +382,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--cars", type=int, default=None)
     s.add_argument("--steps", type=int, default=None)
     s.add_argument("--run-dir", default=None)
-    s.add_argument("--device", default="auto")
+    s.add_argument("--device", default=None, help="torch device override, e.g. cpu/cuda; default: config")
     s.add_argument("--fresh", action="store_true",
                    help="start a new run instead of resuming run_dir/latest.pt")
     s.set_defaults(func=cmd_train)
@@ -388,7 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(s)
     s.add_argument("--recordings", nargs="*", default=None)
     s.add_argument("--out-dir", default=None)
-    s.add_argument("--device", default="auto")
+    s.add_argument("--device", default=None, help="torch device override, e.g. cpu/cuda; default: config")
     s.add_argument("--synthetic-spline", action="store_true")
     s.set_defaults(func=cmd_bc)
 
