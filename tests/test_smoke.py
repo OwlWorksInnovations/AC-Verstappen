@@ -330,3 +330,15 @@ def test_metrics_header_upgrades_when_column_added(tmp_path) -> None:
     rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
     assert rows[0]["env_steps"] == "1" and rows[0]["centre_line_scale"] == ""
     assert rows[1]["env_steps"] == "2" and rows[1]["centre_line_scale"] == "1.0"
+
+
+def test_resolve_device_guards_cuda(monkeypatch) -> None:
+    """An explicit CUDA request fails clearly when torch has no GPU support."""
+    import torch
+
+    from acrl.sac import resolve_device
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert resolve_device("auto") == torch.device("cpu")
+    with pytest.raises(RuntimeError, match="CUDA was requested"):
+        resolve_device("cuda")

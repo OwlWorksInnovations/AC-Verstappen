@@ -1,0 +1,98 @@
+# CUDA/RTX 3050 laptop variant.
+# Same policy and curriculum as akina_downhill.toml, but the learner runs on
+# the GPU and uses the laptop's 32 GB RAM for a larger replay buffer. Network
+# size, quantile count and update cadence are deliberately unchanged: the 3050
+# has limited VRAM, and raising updates_per_step previously diverged the critic.
+
+[spline]
+dump_path = "spline/akina_downhill.csv"
+allow_synthetic = false
+
+[session]
+cars = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79]   # 79 AI: needs the extra pits (tools/track/make_extra_pits.py)
+control_hz = 60.0
+time_scale = 1.0
+disable_collisions = true
+attach_timeout_s = 60.0
+
+[env]
+finish_point = 0.995
+start_point = 0.002
+max_episode_s = 300.0
+stuck_speed_ms = 1.0
+stuck_seconds = 4.0
+crash_grace_s = 0.25
+wait_timeout_s = 20.0
+off_track_margin_m = 0.8
+steer_lock_deg = 450.0
+
+focus_resets = true
+focus_share = 0.65
+focus_runup_m = 200.0
+focus_forget = 0.998
+focus_prior = 25.0
+focus_warmup_passes = 20.0
+focus_power = 2.0
+focus_max_share = 0.15
+focus_min_dist_m = 50.0
+
+[reward]
+progress = 1.0
+progress_clip_min = -10.0
+progress_clip_max = 60.0
+lateral = 0.02
+lateral_scale = 5.0
+heading = 0.5
+heading_scale = 0.5
+steer_rate = 0.2
+steer_excess = 0.5
+action_change = 0.02
+crash = 50.0
+off_track = 3.0
+reverse = 2.0
+finish = 100.0
+scale = 1.0
+
+[net]
+hidden = [256, 256]
+n_quantiles = 32
+activation = "relu"
+
+[sac]
+lr_actor = 0.0003
+lr_critic = 0.0003
+lr_alpha = 0.0003
+gamma = 0.99
+tau = 0.005
+batch_size = 1024             # GPU handles 2x the CPU batch; ~1.8 MB per transfer
+buffer_size = 2000000         # ~730 MB system RAM, not VRAM
+learning_starts = 20000
+grad_steps_per_step = 1.0
+huber_kappa = 1.0
+log_std_min = -5.0
+log_std_max = 1.0
+alpha_min = 0.01
+
+[train]
+total_steps = 0
+seed = 0
+run_dir = "runs/sac-cuda"     # separate from the CPU run; never resume a CPU buffer here
+log_every = 500
+save_every = 25000
+eval_every = 50000
+device = "cuda"               # explicit: fails fast if torch has no CUDA build/driver
+num_threads = 0
+print_every = 2000
+updates_per_step = 0.4        # keep the known-stable cadence
+fade_floor = 0.5
+fade_steps = 600000
+fade_centre_line = false
+
+[bc]
+epochs = 50
+batch_size = 1024
+lr = 0.0003
+val_fraction = 0.1
+recordings = []
+out_dir = "runs/bc"
+device = "auto"

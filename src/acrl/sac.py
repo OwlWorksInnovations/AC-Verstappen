@@ -103,6 +103,12 @@ def _fused_ok() -> bool:
 def resolve_device(name: str) -> torch.device:
     if name == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if name.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA was requested but torch.cuda.is_available() is False. "
+            "Install a CUDA build of PyTorch (see docs/CUDA.md) and check your "
+            "NVIDIA driver; use device = \"auto\" to fall back to CPU."
+        )
     return torch.device(name)
 
 

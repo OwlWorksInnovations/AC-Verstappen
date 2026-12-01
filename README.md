@@ -21,6 +21,7 @@ Python 3.12, AMD Ryzen 5 5500 (12 threads), 16 GB RAM. Training is CPU only.
 | Path | Purpose |
 |---|---|
 | `Start-ACRL-Akina.cmd` / `Stop-ACRL.cmd` / `Drive-ACRL.cmd` | Daily use: start/resume, stop (saves), watch runs |
+| `Start-ACRL-Akina-CUDA.cmd`, `configs/akina_downhill_cuda.toml` | CUDA branch only: RTX 3050 laptop run, separate `runs/sac-cuda/` (see `docs/CUDA.md`) |
 | `configs/akina_downhill.toml` | The run config: cars, env, reward, SAC, training |
 | `src/acrl/protocol.py` | ctypes layouts of CSP's `AcTools.CSP.NewBehaviour.CustomAI.*` shared memory |
 | `src/acrl/bridge.py` | Shared-memory bridge: controls, state, SimState (collisions off, time scale), heartbeat |
@@ -52,7 +53,7 @@ Do all of this with **Assetto Corsa closed**.
    .\.venv\Scripts\Activate.ps1
    pip install -r requirements.txt
    pip install -e .
-   python -m pytest -q          # 8 tests, no AC needed
+   python -m pytest -q          # 14 tests, no AC needed
    ```
 2. **CSP Custom AI** on: `assettocorsa/extension/config/new_behaviour.ini` → `[CUSTOM_AI] ENABLED=1`.
 3. **Track permissions** in `content/tracks/pk_akina/akina_downhill/data/surfaces.ini`:
