@@ -96,7 +96,9 @@ class TrainConfig:
     # fight a real racing line. Once the finish rate (last ~512 runs) has been
     # >= fade_finish_rate for fade_stable_reports reports in a row, both are
     # ramped linearly to fade_floor x their start value over fade_steps.
-    fade_centre_line: bool = True
+    # Off by default: both auto-triggers coincided with a long finish-rate
+    # collapse (see README §6). Enable explicitly only for a deliberate test.
+    fade_centre_line: bool = False
     fade_finish_rate: float = 0.35
     fade_stable_reports: int = 20
     fade_steps: int = 300_000

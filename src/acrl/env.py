@@ -85,6 +85,27 @@ class EnvConfig:
     # Give AiLoop this long to teleport a finished/crashed car back.
     wait_timeout_s: float = 20.0
 
+    # Crash-focused resets (curriculum). The env tracks passes and failures per
+    # 100 m bin, so it knows the crash *rate* of every stretch rather than the
+    # raw count (raw counts mostly follow where the cars were sent). A
+    # `focus_share` fraction of resets then starts 1x..2x `focus_runup_m` before
+    # a bin whose failure rate is above the track median; the rest stay uniform
+    # so nothing is forgotten and the statistics never lock in. `focus_forget`
+    # decays both counts once per completed episode: a fixed corner loses its
+    # priority on its own, and the next worst spot takes over.
+    focus_resets: bool = True
+    focus_share: float = 0.65
+    focus_runup_m: float = 200.0
+    focus_forget: float = 0.998
+    focus_prior: float = 25.0
+    # Wait until the average 100 m bin has ~this many passes before trusting
+    # the estimates; otherwise the first crash would steer the whole curriculum.
+    focus_warmup_passes: float = 20.0
+    focus_power: float = 2.0
+    focus_max_share: float = 0.15
+    # A failure this soon after the start is a teleport artefact, not a corner.
+    focus_min_dist_m: float = 50.0
+
     reward: RewardConfig = field(default_factory=RewardConfig)
 
 
@@ -139,6 +160,28 @@ class AcVecEnv:
         self._rng = np.random.default_rng()
         # 100 m bin index -> {"offtrack": n, "collision": n, "stuck": n}
         self.crash_bins: dict[int, dict[str, int]] = {}
+        # Session-cumulative passes per 100 m bin (for the crash rate in
+        # crashes.csv). Unlike the focus counters below, this one is not decayed
+        # and is not used for sampling.
+        self.pass_bins: dict[int, int] = {}
+
+        # Focus sampler state. `_focus_*` are decayed so the curriculum follows
+        # the current policy; the start bin/kind of each agent's current episode
+        # is remembered so the outcome can be credited to it.
+        self._focus_nbins = max(1, int(np.ceil(self.spline.length / self.CRASH_BIN_M)))
+        self._focus_pass = np.zeros(self._focus_nbins, dtype=np.float64)
+        self._focus_fail = np.zeros(self._focus_nbins, dtype=np.float64)
+        self._start_bin = np.zeros(n, dtype=np.int64)
+        self._start_s = np.zeros(n, dtype=np.float64)
+        self._start_focus = np.zeros(n, dtype=bool)
+        # Uniform-only outcome window, used to score best.pt once resets are
+        # biased (focused runs deliberately start before hard corners).
+        self._completed_uniform: deque[dict] = deque(maxlen=512)
+        self._start_lo_s = float(cfg.start_point) * spline.length
+        self._start_hi_s = max(
+            self._start_lo_s,
+            float(cfg.random_start_max) * float(cfg.finish_point) * spline.length,
+        )
 
     # -- helpers ------------------------------------------------------------
 
@@ -255,7 +298,7 @@ class AcVecEnv:
                 if self._wait_t[i] >= self.cfg.teleport_settle_s and near:
                     self._waiting[i] = False
                     self._wait_t[i] = 0.0
-                    self._begin_episode(i, s, coll)
+                    self._begin_episode(i, s, coll, focus=self._start_focus[i])
                     started[i] = True
                 elif self._wait_t[i] > 3.0:
                     self._send_teleport(i)  # CSP missed it; try again
@@ -300,7 +343,9 @@ class AcVecEnv:
                 info["finished"][i] = finished
                 info["crashed"][i] = not finished
                 self._accumulate(i, reward[i])
-                self._record_episode(i, finished)
+                # `s` is already the post-jump position; the stretch that was
+                # actually driven ends at the previous sample.
+                self._record_episode(i, finished, self._prev_s[i])
                 self._enter_wait(i, s, coll)
                 new_obs[i] = self._build_obs(car, sp, geom, self.prev_action[i])
                 continue
@@ -359,11 +404,11 @@ class AcVecEnv:
                 if not finished:
                     why = "collision" if collided else ("offtrack" if crashed else "stuck")
                     self._log_crash(s, why)
-                self._record_episode(i, finished)
+                self._record_episode(i, finished, s)
                 self._enter_wait(i, s, coll)
             elif timeout:
                 truncated[i] = True
-                self._record_episode(i, False)
+                self._record_episode(i, False, s)
                 self._begin_episode(i, s, coll)
                 started[i] = True
             else:
@@ -384,7 +429,7 @@ class AcVecEnv:
 
     # -- episode bookkeeping ------------------------------------------------
 
-    def _begin_episode(self, i: int, s: float, coll: int) -> None:
+    def _begin_episode(self, i: int, s: float, coll: int, focus: bool = False) -> None:
         self._prev_s[i] = s
         self._prev_coll[i] = coll
         self._hit_t[i] = -1.0
@@ -394,6 +439,9 @@ class AcVecEnv:
         self._ep_return[i] = 0.0
         self._ep_len[i] = 0
         self._episodes[i] += 1
+        self._start_s[i] = s
+        self._start_bin[i] = self._bin_of(s)
+        self._start_focus[i] = bool(focus)
         self.prev_action[i] = 0.0
 
     def _enter_wait(self, i: int, s: float, coll: int) -> None:
@@ -405,12 +453,12 @@ class AcVecEnv:
             self._send_teleport(i)
 
     def _send_teleport(self, i: int) -> None:
-        lo = float(self.cfg.start_point)
-        hi = max(lo, float(self.cfg.random_start_max) * float(self.cfg.finish_point))
-        sp = float(self._rng.uniform(lo, hi))
-        pos, tangent = self.spline.sample_world(sp)
+        s, focus = self._pick_start_s()
+        pos, tangent = self.spline.sample_world(s / self.spline.length)
         pos = np.asarray(pos, dtype=np.float64) + np.array([0.0, 0.5, 0.0])
-        self._target_s[i] = sp * self.spline.length
+        self._target_s[i] = s
+        # Consumed by `_begin_episode` once the car has settled.
+        self._start_focus[i] = focus
         self.backend.teleport(self.cars[i], pos, tangent)
 
     def _accumulate(self, i: int, r: float) -> None:
@@ -418,6 +466,98 @@ class AcVecEnv:
         self._ep_len[i] += 1
 
     CRASH_BIN_M = 100.0
+
+    def _bin_of(self, s_m: float) -> int:
+        return int(np.clip(s_m // self.CRASH_BIN_M, 0, self._focus_nbins - 1))
+
+    def _pick_start_s(self) -> tuple[float, bool]:
+        """Start position (metres along the spline) and whether it is focused."""
+        c = self.cfg
+        lo, hi = self._start_lo_s, self._start_hi_s
+        if not c.focus_resets or self._rng.random() >= c.focus_share:
+            return float(self._rng.uniform(lo, hi)), False
+        p = self.focus_weights()
+        if p is None:
+            return float(self._rng.uniform(lo, hi)), False
+        b = int(self._rng.choice(len(p), p=p))
+        # Aim at a point inside the bad bin, then back off so the car arrives
+        # at it with speed instead of being dropped on the apex at 0 km/h. The
+        # run-up is 1x..2x focus_runup_m so entry speed is not always the same.
+        c0, c1 = b * self.CRASH_BIN_M, (b + 1) * self.CRASH_BIN_M
+        lo_c = min(max(c0, lo + 1.0), c1)   # never aim on the start line itself
+        corner = float(self._rng.uniform(lo_c, c1)) if c1 > lo_c else c1
+        runup = c.focus_runup_m * float(self._rng.uniform(1.0, 2.0))
+        start = corner - runup
+        if start < lo:
+            # Bad stretch too close to the start line for a full run-up: use a
+            # random shorter one, so resets do not all pile on one pad.
+            start = float(self._rng.uniform(lo, max(lo, corner)))
+        return float(min(start, hi)), True
+
+    def focus_weights(self) -> np.ndarray | None:
+        """Probability per 100 m bin, or None to fall back to uniform.
+
+        Failure rate per bin is passes-normalised, so sending more cars at a
+        corner does not by itself make it look worse. Bins are only eligible if
+        a car can start inside the allowed start range.
+        """
+        c = self.cfg
+        n = len(self._focus_pass)
+        if n != self._focus_nbins or n == 0:
+            return None
+        bin_start = np.arange(n) * self.CRASH_BIN_M
+        mask = (bin_start + self.CRASH_BIN_M >= self._start_lo_s) & (
+            bin_start <= self._start_hi_s
+        )
+        total = float(self._focus_pass.sum())
+        if not mask.any() or total < c.focus_warmup_passes * float(mask.sum()):
+            return None
+        base = float(self._focus_fail.sum()) / max(total, 1e-9)
+        prior = c.focus_prior
+        rate = (self._focus_fail + prior * base) / (self._focus_pass + prior)
+        # 100 m bins are noisy; a corner's failure spills into its neighbours.
+        smooth = rate.copy()
+        smooth[1:-1] = 0.25 * rate[:-2] + 0.5 * rate[1:-1] + 0.25 * rate[2:]
+        ref = float(np.median(smooth[mask]))
+        excess = np.where(mask, np.maximum(smooth - ref, 0.0), 0.0)
+        w = excess ** max(c.focus_power, 0.1)
+        total_w = float(w.sum())
+        if not np.isfinite(total_w) or total_w <= 0.0:
+            return None
+        p = w / total_w
+        # No single 100 m spot may swallow the whole focused share: blend with
+        # a uniform distribution *over the eligible bins* until the peak is
+        # under focus_max_share. This is what keeps the curriculum from
+        # ping-ponging between two corners.
+        n_ok = int(mask.sum())
+        cap = min(max(float(c.focus_max_share), 1.0 / n_ok), 1.0)
+        peak = float(p.max())
+        if peak > cap:
+            a = (cap - 1.0 / n_ok) / max(peak - 1.0 / n_ok, 1e-12)
+            p = a * p + (1.0 - a) * mask / n_ok
+        return p
+
+    def focus_rate_by_bin(self) -> dict[int, float]:
+        """Current (decayed) crashes per pass for each 100 m bin.
+
+        This is what `focus_weights` scores; it moves as the policy changes,
+        unlike the cumulative counts in `crash_bins`."""
+        return {
+            b: float(f / p)
+            for b, (p, f) in enumerate(zip(self._focus_pass, self._focus_fail))
+            if p > 0.0
+        }
+
+    def focus_worst_bin(self, min_passes: float = 25.0) -> tuple[int, float] | None:
+        """(bin, current failure rate) of the worst stretch, or None."""
+        best: tuple[int, float] | None = None
+        for b, (p, f) in enumerate(zip(self._focus_pass, self._focus_fail)):
+            if p < min_passes:
+                continue
+            r = float(f / p)
+            if best is None or r > best[1]:
+                best = (b, r)
+        return best
 
     def _log_crash(self, s_m: float, why: str) -> None:
         """Count crashes per 100 m of track, by cause (see Trainer: crashes.csv)."""
@@ -445,21 +585,41 @@ class AcVecEnv:
             self._hit_t[i] = -1.0
         return False
 
-    def _record_episode(self, i: int, finished: bool) -> None:
-        self._completed.append(
-            {
-                "car": self.cars[i],
-                "return": float(self._ep_return[i]),
-                "length": int(self._ep_len[i]),
-                "finished": bool(finished),
-            }
-        )
+    def _record_episode(self, i: int, finished: bool, s_end: float = -1.0) -> None:
+        start_bin = int(self._start_bin[i])
+        end_bin = self._bin_of(s_end) if s_end >= 0.0 else start_bin
+        if end_bin < start_bin:            # jumped backwards (external reset)
+            end_bin = start_bin
+        travelled = s_end - self._start_s[i] if s_end >= 0.0 else 0.0
+
+        # Exposure: one pass per 100 m bin the car covered.
+        self._focus_pass *= self.cfg.focus_forget
+        self._focus_fail *= self.cfg.focus_forget
+        self._focus_pass[start_bin:end_bin + 1] += 1.0
+        for b in range(start_bin, end_bin + 1):
+            self.pass_bins[b] = self.pass_bins.get(b, 0) + 1
+        # Credit the failure to where it happened -- unless it happened right
+        # off the teleport pad, which says nothing about that corner.
+        if not finished and travelled >= self.cfg.focus_min_dist_m:
+            self._focus_fail[end_bin] += 1.0
+
+        entry = {
+            "car": self.cars[i],
+            "return": float(self._ep_return[i]),
+            "length": int(self._ep_len[i]),
+            "finished": bool(finished),
+            "focus": bool(self._start_focus[i]),
+        }
+        self._completed.append(entry)
+        if not entry["focus"]:
+            self._completed_uniform.append(entry)
 
     # -- metrics ------------------------------------------------------------
 
     def stats(self) -> dict:
         active = ~self._waiting
         done = list(self._completed)
+        uni = list(self._completed_uniform)
         return {
             "steps": self.steps,
             "transitions": self.total_transitions,
@@ -468,6 +628,10 @@ class AcVecEnv:
             "running": int(active.sum()),
             "finished": sum(1 for e in done if e["finished"]),
             "crashed": sum(1 for e in done if not e["finished"]),
+            "finished_uniform": sum(1 for e in uni if e["finished"]),
+            "crashed_uniform": sum(1 for e in uni if not e["finished"]),
+            "finished_focus": sum(1 for e in done if e["finished"] and e["focus"]),
+            "crashed_focus": sum(1 for e in done if not e["finished"] and e["focus"]),
             "ep_len_mean": float(np.mean([e["length"] for e in done])) if done else 0.0,
             "ep_return_mean": float(np.mean([e["return"] for e in done])) if done else 0.0,
             "ep_return_last": float(done[-1]["return"]) if done else 0.0,

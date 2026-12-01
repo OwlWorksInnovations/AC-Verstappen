@@ -96,13 +96,20 @@ Training runs until you stop it (`train.total_steps = 0`).
 - `checkpoints/step_*.pt`: a copy of the model every 100k steps, for rolling back.
 - `best.pt`: saved whenever the finish rate (mean of 5 reports) beats the previous best.
 - Roll back: stop training, move `latest.pt` and `buffer.npz` aside, copy the backup to
-  `latest.pt`, start. Start with an empty buffer after any reward change.
+  `latest.pt`, start. Start with an empty buffer after any reward change. The same applies when
+  restoring `best.pt` after a collapse: a buffer full of collapsed transitions dragged the 43%
+  policy back to ~1% within ~10k steps. Rename `buffer.npz` instead of deleting it.
 
 ### Reading progress
 
 `runs/sac/metrics.csv` (one row per 2000 steps). Useful columns: `finished` / `crashed`
 (of the last ~512 runs), `ep_return_mean`, `critic_loss`, `q_mean`, `alpha`, `fps` (steps/s),
-`centre_line_scale`. `runs/sac/crashes.csv` lists crash locations per 100 m with the cause.
+`centre_line_scale`. `runs/sac/crashes.csv` lists crash spots per 100 m with cumulative
+**`crashes`** / **`passes`** (how many runs drove through) and **`rate_pct`**, the *current* failures
+per pass — the decayed number the focus sampler acts on. A corner is fixed when `rate_pct` falls
+even though the curriculum keeps sending cars at it. `runs/sac/focus.csv` (one row per report)
+separates the finish rate on focused vs uniform resets; **`fin_uniform` is the number to compare
+over time**, because the overall `finished` count is biased towards hard corners by design.
 
 Healthy: `q_mean` about 8–17 and flat, `critic_loss` about 0.5–2. A steady climb of `q_mean`
 past ~20 with rising critic loss and cars coasting at ~15 km/h is the collapse seen earlier
@@ -115,6 +122,14 @@ past ~20 with rising critic loss and cars coasting at ~15 km/h is the collapse s
 - **Resets**: Python owns them. A crashed/finished car brakes, is teleported (`teleport_to=2`) to a
   random point between the start and 90% of the track, and starts a new run after settling.
   Initial teleports are staggered 2 cars per tick.
+- **Crash-focused resets**: by default 65% of resets start 200–400 m before a stretch that is
+  currently crashing (crash rate per pass, not raw count), the other 35% stay uniform. The rate
+  stats decay once per finished run, so a fixed corner stops being prioritised on its own and the
+  next worst one takes over — that is what stops the "good here, bad there" ping-pong. No single
+  100 m spot takes more than 15% of focused resets (`focus_*` in `[env]`). After a (re)start it
+  waits until each 100 m stretch has ~20 passes of evidence before focusing, so the first few
+  crashes cannot steer it. Focused runs are deliberately harder, so `best.pt` and the fade trigger
+  use the uniform resets only.
 - **Control**: 60 Hz of simulation time, actions = steer -1..1, throttle 0..1, brake 0..1,
   auto-shift. Steering is **rate-limited** to 6.0 per second (lock to lock ~0.33 s). The replay
   buffer stores the policy's **raw** action; the limit is part of the environment.
@@ -144,14 +159,16 @@ Ego only: the agent never sees other cars.
 ## 6. Reward (`reward.py`, values in the TOML)
 
 Per step: `+ progress (metres along the AI line)`
-`- lateral (0.02) - heading (0.5)` centre-line pull, faded to 50% once finishes are stable
+`- lateral (0.02) - heading (0.5)` centre-line pull (kept at full strength; see below)
 `- steer_rate (0.2) * |Δ applied steer| - action_change (0.02) * |Δ action|²`
 `- steer_excess (0.5) * |requested - applied steer|` (stops "full lock + limiter" zig-zag)
 `- understeer (0.02) * min(front nd_slip - 1.2, 2)` only while rear nd_slip < 1.0 (drifts are free)
 `- off_track (3)` per step off, `- crash (50)`, `+ finish (100)`.
 
-Centre-line fade (`train.fade_*`): once ≥ 35% of runs finish for 20 reports in a row, `lateral`
-and `heading` ramp to 50% over 600k steps. A full fade to 5% was tried and cut finishes from ~60% to ~15%.
+Centre-line fade (`train.fade_*`) is **disabled** (`fade_centre_line = false`). It auto-triggered at
+two finish-rate peaks (3.4 M: 60% → 38%, 8.74 M: 43% → 6%) and each ramp coincided with a long
+collapse; a full fade to 5% had already cut finishes from ~60% to ~15%. The policy keeps full
+`lateral`/`heading` guidance — retry fading only deliberately, with a much higher trigger.
 
 ---
 

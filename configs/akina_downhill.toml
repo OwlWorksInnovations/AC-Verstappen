@@ -25,6 +25,20 @@ wait_timeout_s = 20.0
 off_track_margin_m = 0.8
 steer_lock_deg = 450.0
 
+# Crash-focused resets: most episodes start `focus_runup_m` before a stretch
+# whose crash-per-pass rate is above the track median, the rest stay uniform.
+# A fixed corner loses priority automatically as its rate falls (counts decay
+# by `focus_forget` per episode), so the next worst spot takes over.
+focus_resets = true
+focus_share = 0.65
+focus_runup_m = 200.0
+focus_forget = 0.998
+focus_prior = 25.0
+focus_warmup_passes = 20.0
+focus_power = 2.0
+focus_max_share = 0.15
+focus_min_dist_m = 50.0
+
 [reward]
 progress = 1.0
 progress_clip_min = -10.0
@@ -75,6 +89,9 @@ print_every = 2000
 updates_per_step = 0.4        # learner cap per env step (79 cars: ~24 updates/s, same reuse per transition as 0.2 at 39 cars)
 fade_floor = 0.5              # centre-line penalties fade to half (full fade to 0.05 cut finishes from ~60% to ~15%)
 fade_steps = 600000           # slower ramp
+# Auto-fade triggered at a peak twice (3.4M: 60% -> 38%, 8.74M: 43% -> 6%)
+# and each ramp coincided with a long collapse. Keep full centre-line guidance.
+fade_centre_line = false
 
 [bc]
 epochs = 50

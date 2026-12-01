@@ -92,9 +92,27 @@ class Trainer:
     def _record(self, row: dict) -> None:
         self._log_rows.append(row)
         path = self.run_dir / "metrics.csv"
+        fieldnames = list(row)
+        if path.exists():
+            with path.open(newline="", encoding="utf-8") as fh:
+                header = next(csv.reader(fh), [])
+            if header and header != fieldnames and header == fieldnames[: len(header)]:
+                # A column was added after this CSV was created. Upgrade the
+                # header in place and pad older rows so the new column can be
+                # read by name instead of landing under DictReader's None key.
+                tmp = path.with_name(path.name + ".tmp")
+                with path.open(newline="", encoding="utf-8") as src, tmp.open(
+                    "w", newline="", encoding="utf-8"
+                ) as dst:
+                    reader, writer = csv.reader(src), csv.writer(dst)
+                    next(reader, None)
+                    writer.writerow(fieldnames)
+                    for old in reader:
+                        writer.writerow(old + [""] * (len(fieldnames) - len(old)))
+                tmp.replace(path)
         write_header = not path.exists()
         with path.open("a", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=list(row))
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
             if write_header:
                 writer.writeheader()
             writer.writerow(row)
@@ -103,11 +121,12 @@ class Trainer:
 
     def save(self, name: str = "latest.pt") -> Path:
         path = self.run_dir / name
+        fade_start = self._fade_start if getattr(self.cfg.train, "fade_centre_line", False) else None
         self.agent.save(
             path,
             extra={
                 "stage": "sac",
-                "fade_start": self._fade_start,
+                "fade_start": fade_start,
                 "best_rate": self._best_rate,
                 "env_steps": self.env_steps,
                 "transitions": self.transitions,
@@ -164,8 +183,15 @@ class Trainer:
             self.buffer.load(buf)
         self._act_actor.load_state_dict(self.agent.actor.state_dict())
         self._best_rate = float(payload.get("best_rate", -1.0))
-        fs = payload.get("fade_start")
-        self._fade_start = int(fs) if fs is not None else None
+        # A checkpoint written while the fade was on can carry a `fade_start`
+        # after the user disables it. Do not let that stale value re-apply the
+        # fade on resume (it previously dropped the reward scale back to 0.5).
+        if getattr(self.cfg.train, "fade_centre_line", False):
+            fs = payload.get("fade_start")
+            self._fade_start = int(fs) if fs is not None else None
+        else:
+            self._fade_start = None
+            self._fade_stable = 0
         self._apply_fade()
         self._log(
             f"resumed from {state}: {self.env_steps} steps, {self.transitions} transitions, "
@@ -310,23 +336,38 @@ class Trainer:
 
     def _apply_fade(self) -> float:
         """Set the centre-line weights for the current step; returns the scale."""
-        if self._fade_start is None:
-            return 1.0
         c = self.cfg.train
+        rw = self.env.cfg.reward
+        if not getattr(c, "fade_centre_line", False) or self._fade_start is None:
+            # Restore full guidance even if an older state left the reward
+            # weights faded; returning early would preserve the old scale.
+            rw.lateral = self._fade_base[0]
+            rw.heading = self._fade_base[1]
+            return 1.0
         t = min(1.0, max(0.0, (self.env_steps - self._fade_start) / max(1, c.fade_steps)))
         scale = 1.0 + (c.fade_floor - 1.0) * t
-        rw = self.env.cfg.reward
         rw.lateral = self._fade_base[0] * scale
         rw.heading = self._fade_base[1] * scale
         return scale
+
+    def _finish_counts(self, stats: dict) -> tuple[int, int]:
+        """Finished and ended runs, on uniform resets only when focus is on.
+
+        Focused resets deliberately start before hard corners, so including
+        them would mix the curriculum into the policy-quality numbers."""
+        if getattr(self.cfg.env, "focus_resets", False):
+            finished = int(stats.get("finished_uniform", 0))
+            return finished, finished + int(stats.get("crashed_uniform", 0))
+        finished = int(stats.get("finished", 0))
+        return finished, finished + int(stats.get("crashed", 0))
 
     def _update_fade(self, stats: dict) -> None:
         c = self.cfg.train
         if not getattr(c, "fade_centre_line", False):
             return
         if self._fade_start is None:
-            ended = stats.get("finished", 0) + stats.get("crashed", 0)
-            rate = stats.get("finished", 0) / ended if ended >= 256 else 0.0
+            finished, ended = self._finish_counts(stats)
+            rate = finished / ended if ended >= 256 else 0.0
             self._fade_stable = self._fade_stable + 1 if rate >= c.fade_finish_rate else 0
             if self._fade_stable >= c.fade_stable_reports:
                 self._fade_start = self.env_steps
@@ -338,10 +379,10 @@ class Trainer:
     BEST_WINDOW = 5
 
     def _update_best(self, stats: dict) -> None:
-        ended = stats.get("finished", 0) + stats.get("crashed", 0)
+        finished, ended = self._finish_counts(stats)
         if ended < 256:
             return
-        self._recent_rates.append(stats.get("finished", 0) / ended)
+        self._recent_rates.append(finished / ended)
         self._recent_rates = self._recent_rates[-self.BEST_WINDOW:]
         if len(self._recent_rates) < self.BEST_WINDOW:
             return
@@ -381,31 +422,83 @@ class Trainer:
         }
         self._record(row)
         self._write_crash_map()
+        self._write_focus(stats)
+        focus_note = ""
+        if getattr(self.cfg.env, "focus_resets", False):
+            u = stats.get("finished_uniform", 0) + stats.get("crashed_uniform", 0)
+            if u:
+                focus_note = f" | uni fin {100 * stats.get('finished_uniform', 0) / u:.0f}%"
         self._log(
             f"steps {self.env_steps} | trans {self.transitions} | "
             f"eps {row['episodes']} (fin {row['finished']} / crash {row['crashed']}) | "
             f"ret {row['ep_return_mean']:.1f} | r {row['reward_mean']:.3f} | "
             f"alpha {row['alpha']:.3f} | q {row['q_mean']:.1f} | "
-            f"{row['fps']:.1f} steps/s"
+            f"{row['fps']:.1f} steps/s{focus_note}"
         )
 
     def _write_crash_map(self) -> None:
-        """runs/<run>/crashes.csv: where crashes happen, per 100 m, this session.
-        Sorted by count so the worst spots are at the top."""
+        """runs/<run>/crashes.csv: crash rate per 100 m, this session.
+
+        `crashes` / `passes` are cumulative totals; `rate_pct` is the *current*
+        failure rate per pass (the decayed state the focus sampler scores), so a
+        corner that is being fixed shows its rate falling while `crashes` keeps
+        its history. `share_pct` is the bin's share of all crashes. Sorted by
+        current rate, worst first."""
         bins = getattr(self.env, "crash_bins", None)
         if not bins:
             return
+        passes = getattr(self.env, "pass_bins", {})
+        current = getattr(self.env, "focus_rate_by_bin", lambda: {})()
         step = getattr(self.env, "CRASH_BIN_M", 100.0)
-        rows = sorted(bins.items(), key=lambda kv: -sum(kv[1].values()))
         total = sum(sum(v.values()) for v in bins.values())
-        lines = ["from_m,to_m,crashes,share_pct,offtrack,collision,stuck"]
-        for b, v in rows:
+        if total <= 0:
+            return
+        rows = []
+        for b, v in bins.items():
             n = sum(v.values())
-            lines.append(f"{b * step:.0f},{(b + 1) * step:.0f},{n},{100 * n / total:.1f},"
-                         f"{v['offtrack']},{v['collision']},{v['stuck']}")
+            p = int(passes.get(b, 0))
+            rate = 100.0 * current[b] if b in current else (100.0 * n / p if p else 0.0)
+            rows.append((rate, n, b, v, p))
+        rows.sort(key=lambda r: (-(1 if r[4] >= 20 else 0), -r[0], -r[1]))
+        lines = ["from_m,to_m,crashes,passes,rate_pct,share_pct,offtrack,collision,stuck"]
+        for rate, n, b, v, p in rows:
+            lines.append(
+                f"{b * step:.0f},{(b + 1) * step:.0f},{n},{p},{rate:.1f},"
+                f"{100 * n / total:.1f},{v['offtrack']},{v['collision']},{v['stuck']}"
+            )
         tmp = self.run_dir / "crashes.csv.tmp"
         tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
         tmp.replace(self.run_dir / "crashes.csv")
+
+    def _write_focus(self, stats: dict) -> None:
+        """runs/<run>/focus.csv: finish rate on focused vs uniform resets.
+
+        `fin_uniform` is the honest progress number while the curriculum is on:
+        focused runs start before known-bad corners by design, so their finish
+        rate says more about the curriculum than about the policy."""
+        if not getattr(self.cfg.env, "focus_resets", False):
+            return
+        fu = int(stats.get("finished_uniform", 0))
+        cu = int(stats.get("crashed_uniform", 0))
+        ff = int(stats.get("finished_focus", 0))
+        cf = int(stats.get("crashed_focus", 0))
+        worst_m, worst_rate = -1, 0.0
+        step = getattr(self.env, "CRASH_BIN_M", 100.0)
+        worst = getattr(self.env, "focus_worst_bin", lambda: None)()
+        if worst is not None:
+            worst_m, worst_rate = int(worst[0] * step), 100.0 * worst[1]
+        path = self.run_dir / "focus.csv"
+        new = not path.exists()
+        with path.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            if new:
+                writer.writerow([
+                    "env_steps", "fin_uniform", "crash_uniform", "fin_focus",
+                    "crash_focus", "worst_m", "worst_rate_pct",
+                ])
+            writer.writerow([
+                self.env_steps, fu, cu, ff, cf, worst_m, round(worst_rate, 1),
+            ])
 
     def _summary(self) -> dict:
         stats = self.env.stats()

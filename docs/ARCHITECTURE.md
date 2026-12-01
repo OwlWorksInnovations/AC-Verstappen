@@ -97,6 +97,22 @@ point between the start and 90% of the track. After 0.6 s settled near the
 target it starts a new episode; if the car is not there after 3 s the teleport
 is resent. Initial teleports are staggered 2 cars per tick.
 
+The random point is not uniform by default: 65% of resets start 1x-2x
+`focus_runup_m` before a 100 m stretch whose crashes-per-pass is above the
+track median, so experience is spent where the policy is failing. Pass/fail
+counts are decayed once per completed episode, which lets a fixed corner drop
+out of the focus set by itself, and a uniform floor keeps the rest of the track
+(and the `best.pt`/fade statistics) representative. A short warm-up (about 20
+passes per 100 m bin) keeps the first few crashes of a session from steering the
+curriculum. A failure within `focus_min_dist_m` of the teleport pad is not
+credited to the corner: that is a reset artefact, not a corner the policy cannot
+take.
+
+The trainer also measures finish rate on uniform resets for `best.pt` and, if
+explicitly re-enabled, the centre-line fade. The fade is off by default in
+`configs/akina_downhill.toml`: both automatic triggers fired at finish-rate
+peaks and the following ramps coincided with long collapses (README §6).
+
 ## What to verify on the first real run
 
 1. `python -m acrl probe --cars 4` shows advancing `packet_id` and plausible
